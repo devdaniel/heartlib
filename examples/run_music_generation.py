@@ -1,6 +1,7 @@
 from heartlib import HeartMuLaGenPipeline
 import argparse
 import torch
+from transformers import BitsAndBytesConfig
 
 
 def parse_args():
@@ -15,16 +16,32 @@ def parse_args():
     parser.add_argument("--topk", type=int, default=50)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--cfg_scale", type=float, default=1.5)
+    parser.add_argument("--load_in_8bit", action="store_true")
+    parser.add_argument("--load_in_4bit", action="store_true")
+    parser.add_argument("--cpu_offload", action="store_true", help="Enable CPU offloading for large models")
+    parser.add_argument("--max_gpu_memory", type=str, default="20GiB", help="Max GPU memory to use (e.g., '20GiB')")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+
+    bnb_config = None
+    if args.load_in_4bit:
+        bnb_config = BitsAndBytesConfig(load_in_4bit=True)
+    elif args.load_in_8bit:
+        bnb_config = BitsAndBytesConfig(load_in_8bit=True)
+
+    device = "auto" if args.cpu_offload else torch.device("cuda")
+    max_memory = {0: args.max_gpu_memory, "cpu": "64GiB"} if args.cpu_offload else None
+
     pipe = HeartMuLaGenPipeline.from_pretrained(
         args.model_path,
-        device=torch.device("cuda"),
+        device=device,
         dtype=torch.bfloat16,
         version=args.version,
+        bnb_config=bnb_config,
+        max_memory=max_memory,
     )
     with torch.no_grad():
         pipe(

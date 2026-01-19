@@ -209,16 +209,19 @@ class HeartMuLaGenPipeline(Pipeline):
     def from_pretrained(
         cls,
         pretrained_path: str,
-        device: torch.device,
+        device,
         dtype: torch.dtype,
         version: str,
         bnb_config: Optional[BitsAndBytesConfig] = None,
+        max_memory: Optional[Dict[Any, str]] = None,
     ):
+        use_auto_device = device == "auto"
+        codec_device = "cuda" if use_auto_device else device
 
         if os.path.exists(
             heartcodec_path := os.path.join(pretrained_path, "HeartCodec-oss")
         ):
-            heartcodec = HeartCodec.from_pretrained(heartcodec_path, device_map=device)
+            heartcodec = HeartCodec.from_pretrained(heartcodec_path, device_map=codec_device)
         else:
             raise FileNotFoundError(
                 f"Expected to find checkpoint for HeartCodec at {heartcodec_path} but not found. Please check your folder {pretrained_path}."
@@ -227,9 +230,16 @@ class HeartMuLaGenPipeline(Pipeline):
         if os.path.exists(
             heartmula_path := os.path.join(pretrained_path, f"HeartMuLa-oss-{version}")
         ):
-            heartmula = HeartMuLa.from_pretrained(
-                heartmula_path, dtype=dtype, quantization_config=bnb_config
-            )
+            load_kwargs = {"torch_dtype": dtype}
+            if bnb_config is not None:
+                load_kwargs["quantization_config"] = bnb_config
+            if use_auto_device:
+                load_kwargs["device_map"] = "auto"
+                if max_memory is not None:
+                    load_kwargs["max_memory"] = max_memory
+            else:
+                load_kwargs["device_map"] = device
+            heartmula = HeartMuLa.from_pretrained(heartmula_path, **load_kwargs)
         else:
             raise FileNotFoundError(
                 f"Expected to find checkpoint for HeartMuLa at {heartmula_path} but not found. Please check your folder {pretrained_path}."
@@ -253,4 +263,6 @@ class HeartMuLaGenPipeline(Pipeline):
                 f"Expected to find gen_config.json for HeartMuLa at {gen_config_path} but not found. Please check your folder {pretrained_path}."
             )
 
-        return cls(heartmula, heartcodec, None, tokenizer, gen_config, device, dtype)
+        # When using device_map="auto", use cuda as the device for autocast
+        actual_device = torch.device("cuda") if use_auto_device else device
+        return cls(heartmula, heartcodec, None, tokenizer, gen_config, actual_device, dtype)

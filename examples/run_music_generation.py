@@ -20,6 +20,7 @@ def parse_args():
     parser.add_argument("--load_in_4bit", action="store_true")
     parser.add_argument("--cpu_offload", action="store_true", help="Enable CPU offloading for large models")
     parser.add_argument("--max_gpu_memory", type=str, default="20GiB", help="Max GPU memory to use (e.g., '20GiB')")
+    parser.add_argument("--offload_before_decode", action="store_true", help="Offload model to CPU before audio decoding to save VRAM")
     return parser.parse_args()
 
 
@@ -42,6 +43,7 @@ if __name__ == "__main__":
         version=args.version,
         bnb_config=bnb_config,
         max_memory=max_memory,
+        offload_before_decode=args.offload_before_decode,
     )
     with torch.no_grad():
         pipe(

@@ -36,6 +36,7 @@ class HeartMuLaGenPipeline(Pipeline):
         config: HeartMuLaGenConfig,
         device: torch.device,
         dtype: torch.dtype,
+        offload_before_decode: bool = False,
     ):
         super().__init__(model, dtype=dtype)
         self.model = model
@@ -43,6 +44,7 @@ class HeartMuLaGenPipeline(Pipeline):
         self.muq_mulan = muq_mulan
         self.text_tokenizer = text_tokenizer
         self.config = config
+        self._offload_before_decode = offload_before_decode
 
         self._parallel_number = audio_codec.config.num_quantizers + 1
         self._muq_dim = model.config.muq_dim
@@ -59,6 +61,12 @@ class HeartMuLaGenPipeline(Pipeline):
             "save_path": kwargs.get("save_path", "output.mp3"),
         }
         return preprocess_kwargs, forward_kwargs, postprocess_kwargs
+
+    def _offload_model(self):
+        """Offload HeartMuLa to CPU to free VRAM for codec."""
+        self.model.reset_caches()
+        self.model.to("cpu")
+        torch.cuda.empty_cache()
 
     def preprocess(self, inputs: Dict[str, Any], cfg_scale: float):
 
@@ -198,6 +206,11 @@ class HeartMuLaGenPipeline(Pipeline):
                 break
             frames.append(curr_token[0:1,])
         frames = torch.stack(frames).permute(1, 2, 0).squeeze(0)
+        torch.cuda.empty_cache()
+
+        if self._offload_before_decode:
+            self._offload_model()
+
         wav = self.audio_codec.detokenize(frames)
         return {"wav": wav}
 
@@ -214,14 +227,22 @@ class HeartMuLaGenPipeline(Pipeline):
         version: str,
         bnb_config: Optional[BitsAndBytesConfig] = None,
         max_memory: Optional[Dict[Any, str]] = None,
+        offload_before_decode: bool = False,
     ):
         use_auto_device = device == "auto"
-        codec_device = "cuda" if use_auto_device else device
+        codec_device = "auto" if use_auto_device else device
 
         if os.path.exists(
             heartcodec_path := os.path.join(pretrained_path, "HeartCodec-oss")
         ):
-            heartcodec = HeartCodec.from_pretrained(heartcodec_path, device_map=codec_device)
+            codec_load_kwargs = {}
+            if use_auto_device:
+                codec_load_kwargs["device_map"] = "auto"
+                if max_memory is not None:
+                    codec_load_kwargs["max_memory"] = max_memory
+            else:
+                codec_load_kwargs["device_map"] = codec_device
+            heartcodec = HeartCodec.from_pretrained(heartcodec_path, **codec_load_kwargs)
         else:
             raise FileNotFoundError(
                 f"Expected to find checkpoint for HeartCodec at {heartcodec_path} but not found. Please check your folder {pretrained_path}."
@@ -265,4 +286,4 @@ class HeartMuLaGenPipeline(Pipeline):
 
         # When using device_map="auto", use cuda as the device for autocast
         actual_device = torch.device("cuda") if use_auto_device else device
-        return cls(heartmula, heartcodec, None, tokenizer, gen_config, actual_device, dtype)
+        return cls(heartmula, heartcodec, None, tokenizer, gen_config, actual_device, dtype, offload_before_decode)

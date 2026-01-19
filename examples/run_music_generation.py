@@ -21,6 +21,8 @@ def parse_args():
     parser.add_argument("--cpu_offload", action="store_true", help="Enable CPU offloading for large models")
     parser.add_argument("--max_gpu_memory", type=str, default="20GiB", help="Max GPU memory to use (e.g., '20GiB')")
     parser.add_argument("--offload_before_decode", action="store_true", help="Offload model to CPU before audio decoding to save VRAM")
+    parser.add_argument("--ref_audio", type=str, default=None, help="Path to reference audio file for style conditioning")
+    parser.add_argument("--style_strength", type=float, default=1.0, help="Style influence strength (0.0-1.0+, default: 1.0)")
     return parser.parse_args()
 
 
@@ -50,6 +52,8 @@ if __name__ == "__main__":
             {
                 "lyrics": args.lyrics,
                 "tags": args.tags,
+                "ref_audio": args.ref_audio,
+                "style_strength": args.style_strength,
             },
             max_audio_length_ms=args.max_audio_length_ms,
             save_path=args.save_path,

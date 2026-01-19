@@ -44,10 +44,15 @@ class HeartMuLaGenPipeline(Pipeline):
         self.muq_mulan = muq_mulan
         self.text_tokenizer = text_tokenizer
         self.config = config
+        self.device = device
         self._offload_before_decode = offload_before_decode
 
         self._parallel_number = audio_codec.config.num_quantizers + 1
         self._muq_dim = model.config.muq_dim
+
+        # Style projection: HeartCodec 128-dim → muq_dim (512)
+        self.style_projection = torch.nn.Linear(128, self._muq_dim)
+        self.style_projection.to(device=device, dtype=dtype)
 
     def _sanitize_parameters(self, **kwargs):
         preprocess_kwargs = {"cfg_scale": kwargs.get("cfg_scale", 1.5)}
@@ -90,11 +95,31 @@ class HeartMuLaGenPipeline(Pipeline):
         if tags_ids[-1] != self.config.text_eos_id:
             tags_ids = tags_ids + [self.config.text_eos_id]
 
-        # process reference audio
-        ref_audio = inputs.get("ref_audio", None)
-        if ref_audio is not None:
-            raise NotImplementedError("ref_audio is not supported yet.")
-        muq_embed = torch.zeros([self._muq_dim], dtype=self.dtype)
+        # process reference audio for style conditioning
+        ref_audio_path = inputs.get("ref_audio", None)
+        if ref_audio_path is not None:
+            # Load audio
+            ref_waveform, sr = torchaudio.load(ref_audio_path)
+            if sr != 48000:
+                ref_waveform = torchaudio.functional.resample(ref_waveform, sr, 48000)
+            # Ensure mono
+            if ref_waveform.shape[0] > 1:
+                ref_waveform = ref_waveform.mean(dim=0, keepdim=True)
+
+            # Extract style features via HeartCodec encoder
+            with torch.no_grad():
+                ref_waveform = ref_waveform.unsqueeze(0).to(self.device)  # (1, 1, samples)
+                style_emb = self.audio_codec.scalar_model.encode(ref_waveform)  # (1, 128, T)
+                style_emb = style_emb.mean(dim=2)  # (1, 128) - temporal mean pooling
+                muq_embed = self.style_projection(style_emb.to(self.dtype)).squeeze(0)  # (512,)
+
+            # Apply style strength (interpolate with zero embedding)
+            style_strength = inputs.get("style_strength", 1.0)
+            if style_strength != 1.0:
+                zero_embed = torch.zeros_like(muq_embed)
+                muq_embed = zero_embed + style_strength * (muq_embed - zero_embed)
+        else:
+            muq_embed = torch.zeros([self._muq_dim], dtype=self.dtype)
         muq_idx = len(tags)
 
         # process lyrics

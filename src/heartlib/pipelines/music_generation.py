@@ -61,6 +61,7 @@ class HeartMuLaGenPipeline(Pipeline):
             "temperature": kwargs.get("temperature", 1.0),
             "topk": kwargs.get("topk", 50),
             "cfg_scale": kwargs.get("cfg_scale", 1.5),
+            "seed": kwargs.get("seed", None),
         }
         postprocess_kwargs = {
             "save_path": kwargs.get("save_path", "output.mp3"),
@@ -120,7 +121,7 @@ class HeartMuLaGenPipeline(Pipeline):
                 muq_embed = zero_embed + style_strength * (muq_embed - zero_embed)
         else:
             muq_embed = torch.zeros([self._muq_dim], dtype=self.dtype)
-        muq_idx = len(tags)
+        muq_idx = len(tags_ids)
 
         # process lyrics
         lyrics = inputs["lyrics"]
@@ -171,7 +172,15 @@ class HeartMuLaGenPipeline(Pipeline):
         temperature: float,
         topk: int,
         cfg_scale: float,
+        seed: Optional[int] = None,
     ):
+        # Set seed for reproducibility
+        if seed is None:
+            seed = torch.randint(0, 2**32, (1,)).item()
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(seed)
+
         prompt_tokens = model_inputs["tokens"]
         prompt_tokens_mask = model_inputs["tokens_mask"]
         continuous_segment = model_inputs["muq_embed"]
@@ -237,11 +246,13 @@ class HeartMuLaGenPipeline(Pipeline):
             self._offload_model()
 
         wav = self.audio_codec.detokenize(frames)
-        return {"wav": wav}
+        return {"wav": wav, "seed": seed}
 
     def postprocess(self, model_outputs: Dict[str, Any], save_path: str):
         wav = model_outputs["wav"]
+        seed = model_outputs.get("seed")
         torchaudio.save(save_path, wav, 48000)
+        return {"save_path": save_path, "seed": seed}
 
     @classmethod
     def from_pretrained(

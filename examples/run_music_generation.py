@@ -23,6 +23,7 @@ def parse_args():
     parser.add_argument("--offload_before_decode", action="store_true", help="Offload model to CPU before audio decoding to save VRAM")
     parser.add_argument("--ref_audio", type=str, default=None, help="Path to reference audio file for style conditioning")
     parser.add_argument("--style_strength", type=float, default=1.0, help="Style influence strength (0.0-1.0+, default: 1.0)")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility (default: random)")
     return parser.parse_args()
 
 
@@ -48,7 +49,7 @@ if __name__ == "__main__":
         offload_before_decode=args.offload_before_decode,
     )
     with torch.no_grad():
-        pipe(
+        result = pipe(
             {
                 "lyrics": args.lyrics,
                 "tags": args.tags,
@@ -60,5 +61,7 @@ if __name__ == "__main__":
             topk=args.topk,
             temperature=args.temperature,
             cfg_scale=args.cfg_scale,
+            seed=args.seed,
         )
     print(f"Generated music saved to {args.save_path}")
+    print(f"Seed used: {result['seed']}")

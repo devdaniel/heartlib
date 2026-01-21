@@ -10,6 +10,24 @@ from tqdm import tqdm
 import torchaudio
 import json
 from transformers import BitsAndBytesConfig
+import warnings
+
+
+def _get_compile_backend(requested_backend: Optional[str]) -> str:
+    """Determine best available backend for torch.compile."""
+    if requested_backend:
+        return requested_backend
+
+    # Check if triton is available (triton-windows on Windows)
+    try:
+        import triton
+        return "inductor"  # Full optimization with triton
+    except ImportError:
+        warnings.warn(
+            "Triton not found. On Windows, install triton-windows for best performance: "
+            "pip install -U 'triton-windows<3.6'. Falling back to eager backend."
+        )
+        return "eager"
 
 
 @dataclass
@@ -264,6 +282,9 @@ class HeartMuLaGenPipeline(Pipeline):
         bnb_config: Optional[BitsAndBytesConfig] = None,
         max_memory: Optional[Dict[Any, str]] = None,
         offload_before_decode: bool = False,
+        compile_model: bool = False,
+        compile_backend: Optional[str] = None,
+        compile_mode: str = "default",
     ):
         use_auto_device = device == "auto"
         codec_device = "auto" if use_auto_device else device
@@ -297,6 +318,28 @@ class HeartMuLaGenPipeline(Pipeline):
             else:
                 load_kwargs["device_map"] = device
             heartmula = HeartMuLa.from_pretrained(heartmula_path, **load_kwargs)
+
+            # Apply torch.compile if requested
+            if compile_model:
+                try:
+                    backend = _get_compile_backend(compile_backend)
+                    # Compile the backbone and decoder transformers specifically
+                    # (not the whole model, which has control flow that causes graph breaks)
+                    heartmula.backbone = torch.compile(
+                        heartmula.backbone,
+                        backend=backend,
+                        mode=compile_mode,
+                        dynamic=True,
+                    )
+                    heartmula.decoder = torch.compile(
+                        heartmula.decoder,
+                        backend=backend,
+                        mode=compile_mode,
+                        dynamic=True,
+                    )
+                    print(f"Backbone and decoder compiled with backend={backend}, mode={compile_mode}")
+                except Exception as e:
+                    warnings.warn(f"torch.compile failed ({e}), continuing without compilation")
         else:
             raise FileNotFoundError(
                 f"Expected to find checkpoint for HeartMuLa at {heartmula_path} but not found. Please check your folder {pretrained_path}."
@@ -334,6 +377,9 @@ class HeartMuLaGenPipeline(Pipeline):
         version: str,
         merge_lora: bool = True,
         offload_before_decode: bool = False,
+        compile_model: bool = False,
+        compile_backend: Optional[str] = None,
+        compile_mode: str = "default",
     ):
         """
         Load HeartMuLa with LoRA adapter weights.
@@ -347,6 +393,9 @@ class HeartMuLaGenPipeline(Pipeline):
             merge_lora: If True, merge LoRA into base weights for faster inference.
                         If False, keep LoRA separate (allows disabling/swapping).
             offload_before_decode: Offload model to CPU before audio decoding.
+            compile_model: If True, apply torch.compile for faster inference.
+            compile_backend: torch.compile backend (default: auto-detect).
+            compile_mode: torch.compile mode.
 
         Returns:
             HeartMuLaGenPipeline with LoRA-finetuned model.
@@ -428,6 +477,28 @@ class HeartMuLaGenPipeline(Pipeline):
                 dtype=dtype,
             )
             load_lora_weights(heartmula, lora_path)
+
+        # Apply torch.compile if requested
+        if compile_model:
+            try:
+                backend = _get_compile_backend(compile_backend)
+                # Compile the backbone and decoder transformers specifically
+                # (not the whole model, which has control flow that causes graph breaks)
+                heartmula.backbone = torch.compile(
+                    heartmula.backbone,
+                    backend=backend,
+                    mode=compile_mode,
+                    dynamic=True,
+                )
+                heartmula.decoder = torch.compile(
+                    heartmula.decoder,
+                    backend=backend,
+                    mode=compile_mode,
+                    dynamic=True,
+                )
+                print(f"Backbone and decoder compiled with backend={backend}, mode={compile_mode}")
+            except Exception as e:
+                warnings.warn(f"torch.compile failed ({e}), continuing without compilation")
 
         # Load tokenizer
         vocab_path = os.path.join(pretrained_path, "tokenizer.json")

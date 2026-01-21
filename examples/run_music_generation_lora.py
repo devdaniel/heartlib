@@ -61,6 +61,15 @@ def parse_args():
     parser.add_argument("--offload_before_decode", action="store_true",
                         help="Offload model to CPU before audio decoding")
 
+    # Compilation arguments
+    parser.add_argument("--compile", action="store_true",
+                        help="Enable torch.compile for faster inference")
+    parser.add_argument("--compile_backend", type=str, default=None,
+                        help="torch.compile backend (default: auto-detect, 'inductor' if triton available)")
+    parser.add_argument("--compile_mode", type=str, default="default",
+                        choices=["default", "reduce-overhead", "max-autotune"],
+                        help="torch.compile mode")
+
     return parser.parse_args()
 
 
@@ -85,6 +94,9 @@ def main():
         version=args.version,
         merge_lora=args.merge_lora,
         offload_before_decode=args.offload_before_decode,
+        compile_model=args.compile,
+        compile_backend=args.compile_backend,
+        compile_mode=args.compile_mode,
     )
     print("Model loaded successfully!")
 

@@ -434,6 +434,15 @@ class HeartMuLaGenPipeline(Pipeline):
         # Load LoRA config
         lora_config = load_lora_config(lora_path)
 
+        # Debug: Print loaded config
+        print(f"\n=== LoRA Config Loaded ===")
+        print(f"  Backbone rank: {lora_config.lora_rank}, alpha: {lora_config.lora_alpha}")
+        print(f"  Backbone modules: {lora_config.backbone_lora_attn_modules}")
+        print(f"  Decoder rank: {lora_config.get_decoder_rank()}, alpha: {lora_config.get_decoder_alpha()}")
+        print(f"  Decoder modules: {lora_config.decoder_lora_attn_modules}")
+        print(f"  decoder_lora_rank raw: {lora_config.decoder_lora_rank}")
+        print(f"  decoder_lora_alpha raw: {lora_config.decoder_lora_alpha}")
+
         if merge_lora:
             # Merge LoRA weights into base model for faster inference
             from safetensors.torch import load_file
@@ -453,13 +462,38 @@ class HeartMuLaGenPipeline(Pipeline):
                 map_location="cpu"
             )
 
-            # Merge
+            # Merge - handle different ranks for backbone vs decoder
             full_state_dict = {**base_state_dict, **lora_state_dict}
-            merged_state_dict = get_merged_lora_ckpt(
-                full_state_dict,
-                rank=lora_config.lora_rank,
-                alpha=lora_config.lora_alpha,
-            )
+
+            # Check if decoder has different rank/alpha
+            decoder_rank = lora_config.get_decoder_rank()
+            decoder_alpha = lora_config.get_decoder_alpha()
+            backbone_rank = lora_config.lora_rank
+            backbone_alpha = lora_config.lora_alpha
+
+            if decoder_rank != backbone_rank or decoder_alpha != backbone_alpha:
+                # Need to merge backbone and decoder separately
+                backbone_dict = {k: v for k, v in full_state_dict.items() if not k.startswith("decoder.")}
+                decoder_dict = {k: v for k, v in full_state_dict.items() if k.startswith("decoder.")}
+
+                merged_backbone = get_merged_lora_ckpt(
+                    backbone_dict,
+                    rank=backbone_rank,
+                    alpha=backbone_alpha,
+                )
+                merged_decoder = get_merged_lora_ckpt(
+                    decoder_dict,
+                    rank=decoder_rank,
+                    alpha=decoder_alpha,
+                )
+                merged_state_dict = {**merged_backbone, **merged_decoder}
+            else:
+                # Same rank/alpha for both - use single merge
+                merged_state_dict = get_merged_lora_ckpt(
+                    full_state_dict,
+                    rank=backbone_rank,
+                    alpha=backbone_alpha,
+                )
 
             # Load merged weights into standard HeartMuLa
             heartmula = HeartMuLa.from_pretrained(

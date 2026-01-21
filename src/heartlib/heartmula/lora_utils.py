@@ -96,11 +96,35 @@ def save_lora_weights(
 
     # Optionally save merged weights
     if save_merged:
-        merged_state_dict = get_merged_lora_ckpt(
-            full_state_dict.copy(),
-            rank=lora_config.lora_rank,
-            alpha=lora_config.lora_alpha,
-        )
+        # Handle different ranks for backbone vs decoder
+        decoder_rank = lora_config.get_decoder_rank()
+        decoder_alpha = lora_config.get_decoder_alpha()
+        backbone_rank = lora_config.lora_rank
+        backbone_alpha = lora_config.lora_alpha
+
+        if decoder_rank != backbone_rank or decoder_alpha != backbone_alpha:
+            # Merge backbone and decoder separately
+            backbone_dict = {k: v for k, v in full_state_dict.items() if not k.startswith("decoder.")}
+            decoder_dict = {k: v for k, v in full_state_dict.items() if k.startswith("decoder.")}
+
+            merged_backbone = get_merged_lora_ckpt(
+                backbone_dict.copy(),
+                rank=backbone_rank,
+                alpha=backbone_alpha,
+            )
+            merged_decoder = get_merged_lora_ckpt(
+                decoder_dict.copy(),
+                rank=decoder_rank,
+                alpha=decoder_alpha,
+            )
+            merged_state_dict = {**merged_backbone, **merged_decoder}
+        else:
+            merged_state_dict = get_merged_lora_ckpt(
+                full_state_dict.copy(),
+                rank=backbone_rank,
+                alpha=backbone_alpha,
+            )
+
         torch.save(merged_state_dict, output_path / "merged_model.pt")
         print(f"Saved merged weights to {output_path / 'merged_model.pt'}")
 
@@ -199,13 +223,36 @@ def merge_lora_weights(
     # Load LoRA state
     lora_state_dict = torch.load(lora_path / "lora_adapter.pt", map_location="cpu")
 
-    # Merge
+    # Merge - handle different ranks for backbone vs decoder
     full_state_dict = {**base_state_dict, **lora_state_dict}
-    merged_state_dict = get_merged_lora_ckpt(
-        full_state_dict,
-        rank=lora_config.lora_rank,
-        alpha=lora_config.lora_alpha,
-    )
+
+    decoder_rank = lora_config.get_decoder_rank()
+    decoder_alpha = lora_config.get_decoder_alpha()
+    backbone_rank = lora_config.lora_rank
+    backbone_alpha = lora_config.lora_alpha
+
+    if decoder_rank != backbone_rank or decoder_alpha != backbone_alpha:
+        # Merge backbone and decoder separately
+        backbone_dict = {k: v for k, v in full_state_dict.items() if not k.startswith("decoder.")}
+        decoder_dict = {k: v for k, v in full_state_dict.items() if k.startswith("decoder.")}
+
+        merged_backbone = get_merged_lora_ckpt(
+            backbone_dict,
+            rank=backbone_rank,
+            alpha=backbone_alpha,
+        )
+        merged_decoder = get_merged_lora_ckpt(
+            decoder_dict,
+            rank=decoder_rank,
+            alpha=decoder_alpha,
+        )
+        merged_state_dict = {**merged_backbone, **merged_decoder}
+    else:
+        merged_state_dict = get_merged_lora_ckpt(
+            full_state_dict,
+            rank=backbone_rank,
+            alpha=backbone_alpha,
+        )
 
     # Save as safetensors
     save_file(merged_state_dict, output_path / "model.safetensors")

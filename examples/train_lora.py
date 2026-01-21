@@ -10,6 +10,10 @@ Usage:
         --output_dir ./outputs/lora
 
     # With pre-tokenized data (faster):
+    python scripts/preprocess_data.py \
+        --input_dir ./data/train \
+        --output_dir ./data/train_tokenized \
+        --checkpoint_dir ./ckpt
     python train_lora.py \
         --model_path ./ckpt/HeartMuLa-oss-3B \
         --data_dir ./data/train_tokenized \
@@ -36,6 +40,8 @@ from heartlib.heartmula.lora_heartmula import HeartMuLaLoRA
 from heartlib.heartmula.lora_utils import (
     freeze_base_model,
     save_lora_weights,
+    load_lora_weights,
+    load_lora_config,
     print_trainable_parameters,
     estimate_lora_memory,
 )
@@ -117,6 +123,8 @@ def parse_args():
                         help="Random seed")
     parser.add_argument("--dry_run", action="store_true",
                         help="Print configuration and exit without training")
+    parser.add_argument("--resume_from", type=str, default=None,
+                        help="Path to checkpoint directory to resume training from")
 
     return parser.parse_args()
 
@@ -129,6 +137,55 @@ def get_dtype(dtype_str: str) -> torch.dtype:
         "bfloat16": torch.bfloat16,
     }
     return dtype_map[dtype_str]
+
+
+def save_training_state(
+    checkpoint_dir: Path,
+    optimizer,
+    scheduler,
+    epoch: int,
+    best_loss: float,
+    device: str,
+):
+    """Save training state for resume capability."""
+    state = {
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "epoch": epoch,
+        "best_loss": best_loss,
+        "torch_rng_state": torch.get_rng_state(),
+    }
+    if device == "cuda" and torch.cuda.is_available():
+        state["cuda_rng_state"] = torch.cuda.get_rng_state()
+
+    torch.save(state, checkpoint_dir / "training_state.pt")
+
+
+def load_training_state(
+    checkpoint_dir: Path,
+    optimizer,
+    scheduler,
+    device: str,
+) -> Dict[str, Any]:
+    """Load training state for resuming training."""
+    state_path = checkpoint_dir / "training_state.pt"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Training state not found at {state_path}")
+
+    state = torch.load(state_path, map_location="cpu", weights_only=False)
+
+    optimizer.load_state_dict(state["optimizer_state_dict"])
+    scheduler.load_state_dict(state["scheduler_state_dict"])
+
+    # Restore RNG states
+    torch.set_rng_state(state["torch_rng_state"])
+    if device == "cuda" and "cuda_rng_state" in state:
+        torch.cuda.set_rng_state(state["cuda_rng_state"])
+
+    return {
+        "epoch": state["epoch"],
+        "best_loss": state["best_loss"],
+    }
 
 
 def setup_model(args) -> HeartMuLaLoRA:
@@ -329,6 +386,39 @@ def main():
             print(f"\nGPU: {torch.cuda.get_device_name(0)}")
             print(f"GPU Memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
 
+    # Validate LoRA config compatibility if resuming
+    if args.resume_from:
+        resume_path = Path(args.resume_from)
+        # Handle if user passed a file instead of directory
+        if resume_path.is_file():
+            resume_path = resume_path.parent
+        print(f"\nValidating checkpoint compatibility: {resume_path}")
+        saved_config = load_lora_config(resume_path)
+
+        # These parameters affect weight shapes and CANNOT be changed
+        errors = []
+        if saved_config.lora_rank != args.lora_rank:
+            errors.append(f"  lora_rank: checkpoint={saved_config.lora_rank}, args={args.lora_rank}")
+        if set(saved_config.backbone_lora_attn_modules) != set(args.lora_target_modules):
+            errors.append(f"  lora_target_modules: checkpoint={saved_config.backbone_lora_attn_modules}, args={args.lora_target_modules}")
+        if saved_config.backbone_apply_lora_to_mlp != args.lora_mlp:
+            errors.append(f"  lora_mlp: checkpoint={saved_config.backbone_apply_lora_to_mlp}, args={args.lora_mlp}")
+
+        if errors:
+            print("\nERROR: Cannot resume - incompatible LoRA architecture parameters:")
+            for e in errors:
+                print(e)
+            print("\nThese parameters affect weight shapes and must match the checkpoint.")
+            print("Use the same values as the original training run, or start fresh.")
+            return
+
+        # These parameters CAN be changed (just print info)
+        if saved_config.lora_alpha != args.lora_alpha:
+            print(f"  Note: lora_alpha changed from {saved_config.lora_alpha} to {args.lora_alpha}")
+        if saved_config.lora_dropout != args.lora_dropout:
+            print(f"  Note: lora_dropout changed from {saved_config.lora_dropout} to {args.lora_dropout}")
+        print("  Checkpoint compatible!")
+
     print(f"\nConfiguration:")
     print(f"  Model path: {args.model_path}")
     print(f"  Data dir: {args.data_dir}")
@@ -417,13 +507,38 @@ def main():
     # Setup optimizer
     optimizer, scheduler = setup_optimizer(model, args, len(dataloader))
 
+    # Resume from checkpoint if specified
+    start_epoch = 0
+    best_loss = float("inf")
+
+    if args.resume_from:
+        resume_path = Path(args.resume_from)
+        # Handle if user passed a file instead of directory
+        if resume_path.is_file():
+            resume_path = resume_path.parent
+        print(f"\nResuming from checkpoint: {resume_path}")
+
+        # Load LoRA weights
+        load_lora_weights(model, resume_path)
+        print("  LoRA weights loaded")
+
+        # Load training state
+        resumed_state = load_training_state(
+            resume_path,
+            optimizer,
+            scheduler,
+            args.device,
+        )
+        start_epoch = resumed_state["epoch"]
+        best_loss = resumed_state["best_loss"]
+        print(f"  Resuming from epoch {start_epoch + 1}")
+        print(f"  Best loss so far: {best_loss:.4f}")
+
     # Training loop
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    best_loss = float("inf")
-
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         avg_loss = train_epoch(model, dataloader, optimizer, scheduler, args, epoch)
         print(f"\nEpoch {epoch + 1}/{args.epochs} - Average Loss: {avg_loss:.4f}")
 
@@ -441,6 +556,15 @@ def main():
                     "args": vars(args),
                 },
             )
+            # Save training state for resume capability
+            save_training_state(
+                checkpoint_dir,
+                optimizer,
+                scheduler,
+                epoch + 1,
+                best_loss,
+                args.device,
+            )
 
             # Save best model
             if avg_loss < best_loss:
@@ -450,6 +574,15 @@ def main():
                     output_dir / "best",
                     lora_config,
                     save_merged=args.save_merged,
+                )
+                # Also save training state for best model
+                save_training_state(
+                    output_dir / "best",
+                    optimizer,
+                    scheduler,
+                    epoch + 1,
+                    best_loss,
+                    args.device,
                 )
                 print(f"  New best model saved!")
 

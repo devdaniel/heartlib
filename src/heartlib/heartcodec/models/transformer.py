@@ -24,6 +24,9 @@ class RotaryEmbedding(nn.Module):
         self.base = base
         self._cache = {}
 
+    def clear_cache(self):
+        self._cache.clear()
+
     def get_sin_cos(self, seq_len: int, device, dtype):
         key = (seq_len, device, dtype)
         cached = self._cache.get(key, None)

@@ -29,6 +29,7 @@ def tokenize_audio(
     audio_path: Union[str, Path],
     codec,
     device: torch.device = None,
+    dtype: torch.dtype = None,
 ) -> torch.Tensor:
     """
     Convert audio file to HeartCodec tokens.
@@ -37,6 +38,7 @@ def tokenize_audio(
         audio_path: Path to audio file (WAV, MP3, etc.)
         codec: HeartCodec model instance
         device: Device to run codec on (defaults to codec's device)
+        dtype: Data type for inference (e.g., torch.float16 for reduced VRAM)
 
     Returns:
         Audio codes tensor of shape [8, num_frames]
@@ -57,17 +59,22 @@ def tokenize_audio(
     # Add batch dimension: [1, 1, samples]
     waveform = waveform.unsqueeze(0)
 
-    # Move to device
+    # Move to device and convert dtype
     if device is None:
         device = next(codec.parameters()).device
-    waveform = waveform.to(device)
+    if dtype is None:
+        dtype = next(codec.parameters()).dtype
+    waveform = waveform.to(device=device, dtype=dtype)
 
-    # Tokenize
-    with torch.no_grad():
-        audio_codes = codec.tokenize(waveform)
-        # Shape: [1, 8, num_frames]
+    # Tokenize (codec.tokenize already uses @torch.inference_mode)
+    audio_codes = codec.tokenize(waveform)
+    # Shape: [1, 8, num_frames]
 
-    return audio_codes.squeeze(0).cpu()  # [8, num_frames]
+    # Move result to CPU and clean up
+    result = audio_codes.squeeze(0).cpu()
+    del waveform, audio_codes
+
+    return result  # [8, num_frames]
 
 
 def tokenize_text(

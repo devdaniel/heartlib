@@ -24,6 +24,7 @@ Output structure:
     └── ...
 """
 import argparse
+import gc
 from pathlib import Path
 from typing import List
 import sys
@@ -62,6 +63,9 @@ def parse_args():
                         help="Audio file extensions to process")
     parser.add_argument("--device", type=str, default="cuda",
                         help="Device for codec (cuda or cpu)")
+    parser.add_argument("--dtype", type=str, default="float16",
+                        choices=["float16", "float32"],
+                        help="Data type for codec inference (float16 uses less VRAM)")
 
     parser.add_argument("--num_workers", type=int, default=1,
                         help="Number of parallel workers (experimental)")
@@ -150,10 +154,13 @@ def main():
     if not codec_path.exists():
         raise FileNotFoundError(f"HeartCodec not found at {codec_path}")
 
+    # Parse dtype
+    dtype = torch.float16 if args.dtype == "float16" else torch.float32
+
     codec = HeartCodec.from_pretrained(str(codec_path))
     codec.eval()
-    codec.to(args.device)
-    print("HeartCodec loaded")
+    codec.to(device=args.device, dtype=dtype)
+    print(f"HeartCodec loaded (dtype={args.dtype})")
 
     # Load tokenizer
     tokenizer_path = checkpoint_dir / "tokenizer.json"
@@ -169,7 +176,7 @@ def main():
     successful = 0
     failed = 0
 
-    for sample in tqdm(samples, desc="Processing"):
+    for idx, sample in enumerate(tqdm(samples, desc="Processing")):
         output_path = output_dir / f"{sample['name']}.pt"
 
         # Skip if already exists and not overwriting
@@ -199,6 +206,12 @@ def main():
         except Exception as e:
             print(f"\nError processing {sample['name']}: {e}")
             failed += 1
+
+        # Memory cleanup after every sample to prevent VRAM accumulation
+        codec.clear_caches()
+        gc.collect()
+        if args.device == "cuda":
+            torch.cuda.empty_cache()
 
     print(f"\nPreprocessing complete!")
     print(f"  Successful: {successful}")

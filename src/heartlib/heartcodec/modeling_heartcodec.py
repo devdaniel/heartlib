@@ -54,6 +54,12 @@ class HeartCodec(PreTrainedModel):
 
         self.sample_rate = config.sample_rate
 
+    def clear_caches(self):
+        """Clear all internal caches to free VRAM."""
+        for module in self.modules():
+            if hasattr(module, "clear_cache"):
+                module.clear_cache()
+
     @torch.inference_mode()
     def tokenize(
         self,

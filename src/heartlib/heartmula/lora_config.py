@@ -14,19 +14,21 @@ class HeartMuLaLoRAConfig:
     Configuration for LoRA (Low-Rank Adaptation) fine-tuning of HeartMuLa.
 
     Args:
-        lora_rank: Rank of the low-rank matrices. Higher = more capacity, more memory.
-        lora_alpha: Scaling factor for LoRA. Common practice is alpha = 2 * rank.
+        lora_rank: Rank of the low-rank matrices for backbone. Higher = more capacity, more memory.
+        lora_alpha: Scaling factor for backbone LoRA. Common practice is alpha = 2 * rank.
         lora_dropout: Dropout probability for LoRA layers.
         backbone_lora_attn_modules: Which attention projections to apply LoRA to in backbone.
             Options: "q_proj", "k_proj", "v_proj", "output_proj"
         backbone_apply_lora_to_mlp: Whether to apply LoRA to MLP layers in backbone.
         decoder_lora_attn_modules: Which attention projections to apply LoRA to in decoder.
         decoder_apply_lora_to_mlp: Whether to apply LoRA to MLP layers in decoder.
+        decoder_lora_rank: Rank for decoder LoRA. If None, uses lora_rank.
+        decoder_lora_alpha: Alpha for decoder LoRA. If None, uses lora_alpha.
         apply_lora_to_output_head: Whether to apply LoRA to codebook0_head.
         quantize_base: Whether to quantize base model weights (QLoRA).
         use_dora: Whether to use DoRA (Weight-Decomposed Low-Rank Adaptation).
     """
-    # LoRA hyperparameters
+    # LoRA hyperparameters (backbone defaults, also used for decoder if not specified)
     lora_rank: int = 8
     lora_alpha: float = 16.0
     lora_dropout: float = 0.0
@@ -43,6 +45,10 @@ class HeartMuLaLoRAConfig:
     )
     decoder_apply_lora_to_mlp: bool = False
 
+    # Separate decoder rank/alpha (None = use backbone values)
+    decoder_lora_rank: Optional[int] = None
+    decoder_lora_alpha: Optional[float] = None
+
     # HeartMuLa-specific layers
     apply_lora_to_output_head: bool = False
 
@@ -51,6 +57,14 @@ class HeartMuLaLoRAConfig:
 
     # DoRA variant
     use_dora: bool = False
+
+    def get_decoder_rank(self) -> int:
+        """Get effective decoder LoRA rank."""
+        return self.decoder_lora_rank if self.decoder_lora_rank is not None else self.lora_rank
+
+    def get_decoder_alpha(self) -> float:
+        """Get effective decoder LoRA alpha."""
+        return self.decoder_lora_alpha if self.decoder_lora_alpha is not None else self.lora_alpha
 
     def to_dict(self) -> dict:
         """Convert config to dictionary for serialization."""
@@ -62,6 +76,8 @@ class HeartMuLaLoRAConfig:
             "backbone_apply_lora_to_mlp": self.backbone_apply_lora_to_mlp,
             "decoder_lora_attn_modules": self.decoder_lora_attn_modules,
             "decoder_apply_lora_to_mlp": self.decoder_apply_lora_to_mlp,
+            "decoder_lora_rank": self.decoder_lora_rank,
+            "decoder_lora_alpha": self.decoder_lora_alpha,
             "apply_lora_to_output_head": self.apply_lora_to_output_head,
             "quantize_base": self.quantize_base,
             "use_dora": self.use_dora,
@@ -109,14 +125,15 @@ class HeartMuLaLoRAConfig:
 
         backbone_total = backbone_num_layers * (backbone_attn_params + backbone_mlp_params)
 
-        # Decoder params (similar calculation)
+        # Decoder params (uses separate rank if specified)
+        decoder_rank = self.get_decoder_rank()
         decoder_attn_params = 0
         for module in self.decoder_lora_attn_modules:
-            decoder_attn_params += 2 * decoder_embed_dim * rank
+            decoder_attn_params += 2 * decoder_embed_dim * decoder_rank
 
         decoder_mlp_params = 0
         if self.decoder_apply_lora_to_mlp:
-            decoder_mlp_params = 2 * rank * (2 * decoder_embed_dim + 2 * intermediate_dim + decoder_embed_dim + intermediate_dim)
+            decoder_mlp_params = 2 * decoder_rank * (2 * decoder_embed_dim + 2 * intermediate_dim + decoder_embed_dim + intermediate_dim)
 
         decoder_total = decoder_num_layers * (decoder_attn_params + decoder_mlp_params)
 

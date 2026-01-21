@@ -259,7 +259,7 @@ class HeartMuLaLoRA(nn.Module):
                 FLAVORS[config.backbone_flavor]()
             )
 
-        # Build decoder with LoRA if configured
+        # Build decoder with LoRA if configured (uses separate rank/alpha if specified)
         if lora_config.decoder_lora_attn_modules:
             decoder_builder = LORA_FLAVORS.get(config.decoder_flavor)
             if decoder_builder is None:
@@ -268,8 +268,8 @@ class HeartMuLaLoRA(nn.Module):
                 decoder_builder(
                     lora_attn_modules=lora_config.decoder_lora_attn_modules,
                     apply_lora_to_mlp=lora_config.decoder_apply_lora_to_mlp,
-                    lora_rank=lora_config.lora_rank,
-                    lora_alpha=lora_config.lora_alpha,
+                    lora_rank=lora_config.get_decoder_rank(),
+                    lora_alpha=lora_config.get_decoder_alpha(),
                     lora_dropout=lora_config.lora_dropout,
                     use_dora=lora_config.use_dora,
                     quantize_base=lora_config.quantize_base,

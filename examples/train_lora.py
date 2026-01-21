@@ -91,6 +91,10 @@ def parse_args():
                         help="Decoder attention modules to apply LoRA to (e.g., q_proj v_proj)")
     parser.add_argument("--decoder_lora_mlp", action="store_true",
                         help="Apply LoRA to decoder MLP layers")
+    parser.add_argument("--decoder_lora_rank", type=int, default=None,
+                        help="Rank of decoder LoRA matrices (defaults to --lora_rank if not set)")
+    parser.add_argument("--decoder_lora_alpha", type=float, default=None,
+                        help="Scaling factor for decoder LoRA (defaults to --lora_alpha if not set)")
     parser.add_argument("--apply_lora_to_output_head", action="store_true",
                         help="Apply LoRA to codebook0_head output layer")
     parser.add_argument("--quantize_base", action="store_true",
@@ -208,6 +212,8 @@ def setup_model(args) -> HeartMuLaLoRA:
         backbone_apply_lora_to_mlp=args.lora_mlp,
         decoder_lora_attn_modules=args.decoder_lora_attn_modules,
         decoder_apply_lora_to_mlp=args.decoder_lora_mlp,
+        decoder_lora_rank=args.decoder_lora_rank,
+        decoder_lora_alpha=args.decoder_lora_alpha,
         apply_lora_to_output_head=args.apply_lora_to_output_head,
         quantize_base=args.quantize_base,
         use_dora=args.use_dora,
@@ -235,23 +241,49 @@ def setup_model(args) -> HeartMuLaLoRA:
     freeze_base_model(model)
     print_trainable_parameters(model)
 
+    # Print LoRA configuration
+    print("\n=== LoRA Configuration ===")
+    print(f"Backbone: rank={lora_config.lora_rank}, alpha={lora_config.lora_alpha}")
+    if lora_config.decoder_lora_attn_modules:
+        print(f"Decoder:  rank={lora_config.get_decoder_rank()}, alpha={lora_config.get_decoder_alpha()}")
+    else:
+        print("Decoder:  frozen (no LoRA)")
+
     # Verify LoRA adapters are applied
     print("\n=== LoRA Adapter Verification ===")
-    lora_params = []
+    backbone_params = []
+    decoder_params = []
+    other_params = []
+
     for name, param in model.named_parameters():
         if param.requires_grad:
             if "lora" in name.lower() or "magnitude" in name.lower():
-                lora_params.append((name, param.shape))
+                if "backbone" in name:
+                    backbone_params.append((name, param.shape))
+                elif "decoder" in name:
+                    decoder_params.append((name, param.shape))
+                else:
+                    other_params.append((name, param.shape))
 
-    if lora_params:
-        print(f"Found {len(lora_params)} LoRA parameter tensors:")
-        # Show first and last few for brevity
-        for name, shape in lora_params[:5]:
-            print(f"  {name}: {list(shape)}")
-        if len(lora_params) > 10:
-            print(f"  ... ({len(lora_params) - 10} more)")
-        for name, shape in lora_params[-5:]:
-            print(f"  {name}: {list(shape)}")
+    total_lora = len(backbone_params) + len(decoder_params) + len(other_params)
+    if total_lora > 0:
+        print(f"Found {total_lora} LoRA parameter tensors:")
+        if backbone_params:
+            print(f"\n  Backbone ({len(backbone_params)} tensors):")
+            for name, shape in backbone_params[:3]:
+                print(f"    {name}: {list(shape)}")
+            if len(backbone_params) > 3:
+                print(f"    ... ({len(backbone_params) - 3} more)")
+        if decoder_params:
+            print(f"\n  Decoder ({len(decoder_params)} tensors):")
+            for name, shape in decoder_params[:3]:
+                print(f"    {name}: {list(shape)}")
+            if len(decoder_params) > 3:
+                print(f"    ... ({len(decoder_params) - 3} more)")
+        if other_params:
+            print(f"\n  Other ({len(other_params)} tensors):")
+            for name, shape in other_params[:3]:
+                print(f"    {name}: {list(shape)}")
     else:
         print("  WARNING: No LoRA parameters found! Check lora_target_modules.")
 
@@ -437,6 +469,12 @@ def main():
             errors.append(f"  decoder_lora_attn_modules: checkpoint={saved_config.decoder_lora_attn_modules}, args={args.decoder_lora_attn_modules}")
         if saved_config.decoder_apply_lora_to_mlp != args.decoder_lora_mlp:
             errors.append(f"  decoder_lora_mlp: checkpoint={saved_config.decoder_apply_lora_to_mlp}, args={args.decoder_lora_mlp}")
+        # Check decoder rank/alpha (only if decoder LoRA is enabled)
+        if saved_config.decoder_lora_attn_modules:
+            saved_decoder_rank = saved_config.get_decoder_rank()
+            args_decoder_rank = args.decoder_lora_rank if args.decoder_lora_rank is not None else args.lora_rank
+            if saved_decoder_rank != args_decoder_rank:
+                errors.append(f"  decoder_lora_rank: checkpoint={saved_decoder_rank}, args={args_decoder_rank}")
         if saved_config.apply_lora_to_output_head != args.apply_lora_to_output_head:
             errors.append(f"  apply_lora_to_output_head: checkpoint={saved_config.apply_lora_to_output_head}, args={args.apply_lora_to_output_head}")
 
@@ -459,11 +497,16 @@ def main():
     print(f"  Model path: {args.model_path}")
     print(f"  Data dir: {args.data_dir}")
     print(f"  Output dir: {args.output_dir}")
-    print(f"  LoRA rank: {args.lora_rank}")
-    print(f"  LoRA alpha: {args.lora_alpha}")
+    print(f"  Backbone LoRA rank: {args.lora_rank}")
+    print(f"  Backbone LoRA alpha: {args.lora_alpha}")
     print(f"  Backbone target modules: {args.lora_target_modules}")
     print(f"  Backbone MLP LoRA: {args.lora_mlp}")
     print(f"  Decoder target modules: {args.decoder_lora_attn_modules if args.decoder_lora_attn_modules else 'None (frozen)'}")
+    if args.decoder_lora_attn_modules:
+        decoder_rank = args.decoder_lora_rank if args.decoder_lora_rank is not None else args.lora_rank
+        decoder_alpha = args.decoder_lora_alpha if args.decoder_lora_alpha is not None else args.lora_alpha
+        print(f"  Decoder LoRA rank: {decoder_rank}")
+        print(f"  Decoder LoRA alpha: {decoder_alpha}")
     print(f"  Decoder MLP LoRA: {args.decoder_lora_mlp}")
     print(f"  Output head LoRA: {args.apply_lora_to_output_head}")
     print(f"  Quantize base: {args.quantize_base}")

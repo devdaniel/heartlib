@@ -55,6 +55,60 @@ class HeartCodec(PreTrainedModel):
         self.sample_rate = config.sample_rate
 
     @torch.inference_mode()
+    def tokenize(
+        self,
+        audio: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Encode audio waveform to codec tokens.
+
+        Args:
+            audio: Input audio tensor of shape [batch, channels, samples]
+                   Expected sample rate is 48kHz.
+
+        Returns:
+            Codec tokens of shape [batch, num_codebooks (8), num_frames]
+        """
+        device = audio.device
+
+        # Convert stereo to mono if needed
+        if audio.shape[1] > 1:
+            audio = audio.mean(dim=1, keepdim=True)
+
+        # ScalarModel expects [batch*2, channels, samples] for stereo processing
+        # We duplicate the mono audio to simulate stereo processing
+        audio_input = audio.repeat(2, 1, 1)  # [batch*2, 1, samples]
+
+        # Encode to latent using scalar model
+        latent = self.scalar_model.encode(audio_input)  # [batch*2, latent_dim=128, time]
+
+        # Reshape: [batch*2, 128, time] -> [batch, time, 256]
+        batch_size = audio.shape[0]
+        latent = latent.transpose(1, 2)  # [batch*2, time, 128]
+        time_dim = latent.shape[1]
+        latent_dim = latent.shape[2]
+        latent = latent.view(batch_size, 2, time_dim, latent_dim)  # [batch, 2, time, 128]
+        latent = latent.permute(0, 2, 1, 3)  # [batch, time, 2, 128]
+        latent = latent.reshape(batch_size, time_dim, -1)  # [batch, time, 256]
+
+        # Downsample time dimension by 2 to match codec frame rate (12.5 Hz)
+        latent = latent[:, ::2, :]  # [batch, time//2, 256]
+
+        # VQ expects dim=512 input, but scalar model outputs 256
+        # Project to 512-dim by duplicating features (inverse of decode path split)
+        latent = torch.cat([latent, latent], dim=-1)  # [batch, time//2, 512]
+
+        # Quantize using ResidualVQ to get codes
+        self.flow_matching.vq_embed.eval()
+        _, codes, _ = self.flow_matching.vq_embed(latent)
+        # codes shape: [batch, time, num_codebooks=8]
+
+        # Transpose to expected output format
+        codes = codes.transpose(1, 2)  # [batch, num_codebooks, time]
+
+        return codes
+
+    @torch.inference_mode()
     def detokenize(
         self,
         codes,

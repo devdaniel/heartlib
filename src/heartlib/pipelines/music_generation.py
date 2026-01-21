@@ -323,3 +323,125 @@ class HeartMuLaGenPipeline(Pipeline):
         # When using device_map="auto", use cuda as the device for autocast
         actual_device = torch.device("cuda") if use_auto_device else device
         return cls(heartmula, heartcodec, None, tokenizer, gen_config, actual_device, dtype, offload_before_decode)
+
+    @classmethod
+    def from_pretrained_with_lora(
+        cls,
+        pretrained_path: str,
+        lora_path: str,
+        device,
+        dtype: torch.dtype,
+        version: str,
+        merge_lora: bool = True,
+        offload_before_decode: bool = False,
+    ):
+        """
+        Load HeartMuLa with LoRA adapter weights.
+
+        Args:
+            pretrained_path: Path to base model checkpoint directory.
+            lora_path: Path to LoRA adapter weights directory.
+            device: Target device (e.g., torch.device("cuda")).
+            dtype: Target dtype (e.g., torch.bfloat16).
+            version: Model version ("3B" or "7B").
+            merge_lora: If True, merge LoRA into base weights for faster inference.
+                        If False, keep LoRA separate (allows disabling/swapping).
+            offload_before_decode: Offload model to CPU before audio decoding.
+
+        Returns:
+            HeartMuLaGenPipeline with LoRA-finetuned model.
+        """
+        from pathlib import Path
+        from torchtune.modules.peft import get_merged_lora_ckpt
+
+        from ..heartmula.lora_config import HeartMuLaLoRAConfig
+        from ..heartmula.lora_heartmula import HeartMuLaLoRA
+        from ..heartmula.lora_utils import load_lora_config, load_lora_weights
+
+        use_auto_device = device == "auto"
+        codec_device = "auto" if use_auto_device else device
+
+        # Load HeartCodec
+        heartcodec_path = os.path.join(pretrained_path, "HeartCodec-oss")
+        if os.path.exists(heartcodec_path):
+            codec_load_kwargs = {}
+            if use_auto_device:
+                codec_load_kwargs["device_map"] = "auto"
+            else:
+                codec_load_kwargs["device_map"] = codec_device
+            heartcodec = HeartCodec.from_pretrained(heartcodec_path, **codec_load_kwargs)
+        else:
+            raise FileNotFoundError(
+                f"HeartCodec not found at {heartcodec_path}"
+            )
+
+        # Load HeartMuLa with LoRA
+        heartmula_path = os.path.join(pretrained_path, f"HeartMuLa-oss-{version}")
+        if not os.path.exists(heartmula_path):
+            raise FileNotFoundError(
+                f"HeartMuLa not found at {heartmula_path}"
+            )
+
+        # Load LoRA config
+        lora_config = load_lora_config(lora_path)
+
+        if merge_lora:
+            # Merge LoRA weights into base model for faster inference
+            from safetensors.torch import load_file
+
+            # Load base model state
+            base_path = Path(heartmula_path)
+            if (base_path / "model.safetensors").exists():
+                base_state_dict = load_file(base_path / "model.safetensors")
+            else:
+                base_state_dict = {}
+                for shard in sorted(base_path.glob("model*.safetensors")):
+                    base_state_dict.update(load_file(shard))
+
+            # Load LoRA state
+            lora_state_dict = torch.load(
+                Path(lora_path) / "lora_adapter.pt",
+                map_location="cpu"
+            )
+
+            # Merge
+            full_state_dict = {**base_state_dict, **lora_state_dict}
+            merged_state_dict = get_merged_lora_ckpt(
+                full_state_dict,
+                rank=lora_config.lora_rank,
+                alpha=lora_config.lora_alpha,
+            )
+
+            # Load merged weights into standard HeartMuLa
+            heartmula = HeartMuLa.from_pretrained(
+                heartmula_path,
+                torch_dtype=dtype,
+                device_map=device if not use_auto_device else "auto",
+            )
+            heartmula.load_state_dict(merged_state_dict, strict=False)
+        else:
+            # Keep LoRA separate - create LoRA model and load adapter weights
+            heartmula = HeartMuLaLoRA.from_pretrained(
+                heartmula_path,
+                lora_config=lora_config,
+                device=device if not use_auto_device else torch.device("cuda"),
+                dtype=dtype,
+            )
+            load_lora_weights(heartmula, lora_path)
+
+        # Load tokenizer
+        vocab_path = os.path.join(pretrained_path, "tokenizer.json")
+        if os.path.isfile(vocab_path):
+            tokenizer = Tokenizer.from_file(vocab_path)
+        else:
+            raise FileNotFoundError(f"Tokenizer not found at {vocab_path}")
+
+        # Load generation config
+        gen_config_path = os.path.join(pretrained_path, "gen_config.json")
+        if os.path.isfile(gen_config_path):
+            gen_config = HeartMuLaGenConfig.from_file(gen_config_path)
+        else:
+            raise FileNotFoundError(f"gen_config.json not found at {gen_config_path}")
+
+        actual_device = torch.device("cuda") if use_auto_device else device
+        return cls(heartmula, heartcodec, None, tokenizer, gen_config, actual_device, dtype, offload_before_decode)

@@ -1,0 +1,160 @@
+# HeartMuLa LoRA Fine-tuning Configuration
+# =========================================
+#
+# This configuration file contains recommended settings for LoRA fine-tuning.
+# Adjust based on your hardware and training requirements.
+#
+# Usage with train_lora.py:
+#   python examples/train_lora.py \
+#       --model_path ./ckpt/HeartMuLa-oss-3B \
+#       --data_dir ./data/train \
+#       --output_dir ./outputs/lora \
+#       --lora_rank 64 \
+#       --lora_alpha 128
+
+# Model Configuration
+model:
+  checkpoint_dir: ./ckpt/HeartMuLa-oss-3B
+  backbone_flavor: llama-3B
+  decoder_flavor: llama-300M
+
+# LoRA Configuration
+lora:
+  # Core hyperparameters
+  rank: 64                      # Rank of LoRA matrices (8-128 typical)
+  alpha: 128                    # Scaling factor (usually 2x rank)
+  dropout: 0.0                  # Dropout probability (0.0-0.1)
+
+  # Backbone attention modules to apply LoRA
+  # Options: q_proj, k_proj, v_proj, output_proj
+  backbone_attn_modules:
+    - q_proj
+    - v_proj
+    - output_proj
+  backbone_mlp: false           # Apply to MLP layers (gate, up, down)
+
+  # Decoder (smaller model, often left frozen)
+  decoder_attn_modules: []      # Empty = no LoRA on decoder
+  decoder_mlp: false
+
+  # HeartMuLa-specific layers
+  apply_to_output_head: false   # LoRA on codebook0_head
+
+  # QLoRA (4-bit quantization for lower memory)
+  quantize_base: false          # Set true for ~4x memory reduction
+  use_dora: false               # DoRA variant (can improve quality)
+
+# Training Configuration
+training:
+  epochs: 3
+  batch_size: 1                   # Keep low, use gradient accumulation
+  gradient_accumulation_steps: 16 # Effective batch = 16
+  max_grad_norm: 1.0
+
+  # Learning rate schedule
+  learning_rate: 1e-4             # Start conservative
+  min_learning_rate: 1e-6
+  warmup_steps: 100
+  weight_decay: 0.01
+
+# Dataset Configuration
+dataset:
+  # Data directory containing:
+  #   <name>.wav, <name>_lyrics.txt, <name>_tags.txt
+  data_dir: ./data/train
+
+  # Use pre-tokenized data for faster training
+  # Run: python scripts/preprocess_data.py first
+  use_pretokenized: false
+
+  # Sequence length limits
+  max_audio_frames: 750           # ~1 minute at 12.5 Hz
+  max_text_len: 1024              # Maximum text tokens
+
+  # DataLoader settings
+  num_workers: 0                  # 0 = main process (most stable)
+
+# Output Configuration
+output:
+  output_dir: ./outputs/lora_finetune
+  save_every_n_epochs: 1
+  save_merged: false              # Save merged weights (larger files)
+
+# Hardware Configuration
+hardware:
+  device: cuda
+  dtype: bfloat16                 # Options: float32, float16, bfloat16
+  seed: 42
+
+# =========================================
+# Data Preparation Guide
+# =========================================
+#
+# 1. Organize your data:
+#    data/train/
+#    ├── song_001.wav           # Audio file (48kHz mono recommended)
+#    ├── song_001_lyrics.txt    # Plain text lyrics
+#    ├── song_001_tags.txt      # Genre/mood tags (e.g., "pop, energetic")
+#    └── ...
+#
+# 2. (Optional) Pre-tokenize for faster training:
+#    python scripts/preprocess_data.py \
+#        --input_dir ./data/train \
+#        --output_dir ./data/train_tokenized \
+#        --checkpoint_dir ./ckpt
+#
+# 3. Run training:
+#    python examples/train_lora.py \
+#        --model_path ./ckpt/HeartMuLa-oss-3B \
+#        --data_dir ./data/train \
+#        --output_dir ./outputs/lora
+
+# =========================================
+# Memory Usage Estimates (approximate)
+# =========================================
+#
+# Configuration          | VRAM Required
+# -----------------------|---------------
+# Full fine-tune (3B)    | ~50-60 GB
+# LoRA rank=64 (bf16)    | ~15-20 GB
+# LoRA rank=64 (QLoRA)   | ~8-12 GB
+# LoRA rank=8 (bf16)     | ~10-14 GB
+#
+# Tips for reducing memory:
+# 1. Use quantize_base: true (QLoRA)
+# 2. Reduce batch_size to 1, increase gradient_accumulation_steps
+# 3. Reduce lora rank (8-16 still effective)
+# 4. Reduce max_audio_frames (e.g., 375 = ~30 seconds)
+# 5. Use only q_proj and v_proj (not output_proj)
+
+# =========================================
+# Example Commands
+# =========================================
+#
+# Basic training:
+#   python examples/train_lora.py \
+#       --model_path ./ckpt/HeartMuLa-oss-3B \
+#       --data_dir ./data/train \
+#       --output_dir ./outputs/lora
+#
+# With pre-tokenized data:
+#   python examples/train_lora.py \
+#       --model_path ./ckpt/HeartMuLa-oss-3B \
+#       --data_dir ./data/train_tokenized \
+#       --output_dir ./outputs/lora \
+#       --use_pretokenized
+#
+# QLoRA (lower memory):
+#   python examples/train_lora.py \
+#       --model_path ./ckpt/HeartMuLa-oss-3B \
+#       --data_dir ./data/train \
+#       --output_dir ./outputs/lora \
+#       --quantize_base \
+#       --lora_rank 32
+#
+# Generate with trained LoRA:
+#   python examples/run_music_generation_lora.py \
+#       --model_path ./ckpt \
+#       --lora_path ./outputs/lora/best \
+#       --lyrics ./assets/lyrics.txt \
+#       --tags ./assets/tags.txt

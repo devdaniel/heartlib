@@ -376,6 +376,7 @@ class HeartMuLaGenPipeline(Pipeline):
         dtype: torch.dtype,
         version: str,
         merge_lora: bool = True,
+        lora_strength: float = 1.0,
         offload_before_decode: bool = False,
         compile_model: bool = False,
         compile_backend: Optional[str] = None,
@@ -392,6 +393,8 @@ class HeartMuLaGenPipeline(Pipeline):
             version: Model version ("3B" or "7B").
             merge_lora: If True, merge LoRA into base weights for faster inference.
                         If False, keep LoRA separate (allows disabling/swapping).
+            lora_strength: Scaling factor for LoRA effect (0.0=none, 1.0=full, >1.0=amplified).
+                           Only applies when merge_lora=True.
             offload_before_decode: Offload model to CPU before audio decoding.
             compile_model: If True, apply torch.compile for faster inference.
             compile_backend: torch.compile backend (default: auto-detect).
@@ -479,12 +482,12 @@ class HeartMuLaGenPipeline(Pipeline):
                 merged_backbone = get_merged_lora_ckpt(
                     backbone_dict,
                     rank=backbone_rank,
-                    alpha=backbone_alpha,
+                    alpha=backbone_alpha * lora_strength,
                 )
                 merged_decoder = get_merged_lora_ckpt(
                     decoder_dict,
                     rank=decoder_rank,
-                    alpha=decoder_alpha,
+                    alpha=decoder_alpha * lora_strength,
                 )
                 merged_state_dict = {**merged_backbone, **merged_decoder}
             else:
@@ -492,7 +495,7 @@ class HeartMuLaGenPipeline(Pipeline):
                 merged_state_dict = get_merged_lora_ckpt(
                     full_state_dict,
                     rank=backbone_rank,
-                    alpha=backbone_alpha,
+                    alpha=backbone_alpha * lora_strength,
                 )
 
             # Load merged weights into standard HeartMuLa

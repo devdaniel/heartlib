@@ -30,6 +30,8 @@ def parse_args():
                         help="Merge LoRA weights for faster inference")
     parser.add_argument("--no_merge_lora", dest="merge_lora", action="store_false",
                         help="Keep LoRA separate (allows disabling)")
+    parser.add_argument("--lora_strength", type=float, default=1.0,
+                        help="LoRA effect strength (0.0=none, 1.0=full, >1.0=amplified)")
 
     # Input arguments
     parser.add_argument("--lyrics", type=str, default="./assets/lyrics.txt",
@@ -82,6 +84,7 @@ def main():
     print(f"Base model: {args.model_path}")
     print(f"LoRA adapter: {args.lora_path}")
     print(f"Merge LoRA: {args.merge_lora}")
+    print(f"LoRA strength: {args.lora_strength}")
     print()
 
     # Load pipeline with LoRA
@@ -93,6 +96,7 @@ def main():
         dtype=torch.bfloat16,
         version=args.version,
         merge_lora=args.merge_lora,
+        lora_strength=args.lora_strength,
         offload_before_decode=args.offload_before_decode,
         compile_model=args.compile,
         compile_backend=args.compile_backend,

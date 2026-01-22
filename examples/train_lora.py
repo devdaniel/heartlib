@@ -23,13 +23,14 @@ Usage:
 import argparse
 import os
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Tuple, Optional
 
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import LambdaLR
+import math
 from tqdm import tqdm
 
 import sys
@@ -117,6 +118,10 @@ def parse_args():
                         help="Number of warmup steps")
     parser.add_argument("--max_grad_norm", type=float, default=1.0,
                         help="Maximum gradient norm for clipping")
+    parser.add_argument("--codebook_loss_weights", type=float, nargs=8, default=None,
+                        help="Per-codebook loss weights (8 values for c0-c7). Default: equal weights.")
+    parser.add_argument("--decoder_chunk_size", type=int, default=32,
+                        help="Process decoder in chunks to reduce VRAM (default: 32). Set to 0 for no chunking.")
 
     # Hardware arguments
     parser.add_argument("--device", type=str, default="cuda",
@@ -291,7 +296,7 @@ def setup_model(args) -> HeartMuLaLoRA:
 
 
 def setup_optimizer(model, args, steps_per_epoch: int):
-    """Setup optimizer and scheduler."""
+    """Setup optimizer and scheduler with warmup + cosine decay."""
     # Only optimize trainable parameters
     trainable_params = [p for p in model.parameters() if p.requires_grad]
 
@@ -303,69 +308,190 @@ def setup_optimizer(model, args, steps_per_epoch: int):
 
     # Calculate total steps
     total_steps = args.epochs * steps_per_epoch // args.gradient_accumulation_steps
+    warmup_steps = args.warmup_steps
 
-    scheduler = CosineAnnealingLR(
-        optimizer,
-        T_max=max(total_steps, 1),
-        eta_min=args.learning_rate * 0.1,
-    )
+    def lr_lambda(current_step):
+        # Warmup phase: linear ramp from 0 to 1
+        if current_step < warmup_steps:
+            return float(current_step) / float(max(1, warmup_steps))
+        # Cosine decay phase: decay to 10% of peak
+        progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return max(0.1, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    scheduler = LambdaLR(optimizer, lr_lambda)
 
     return optimizer, scheduler
 
 
-def compute_backbone_loss(
+def compute_loss(
     model: HeartMuLaLoRA,
     input_ids: torch.Tensor,
     labels: torch.Tensor,
     attention_mask: torch.Tensor,
-) -> torch.Tensor:
+    codebook_weights: Optional[torch.Tensor] = None,
+    decoder_chunk_size: int = 32,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
-    Compute cross-entropy loss for codebook-0 predictions.
+    Compute cross-entropy loss for ALL codebook predictions (0-7).
 
-    This is a simplified loss that trains the backbone to predict
-    the first codebook token, which is the primary generation target.
+    This trains both backbone (codebook 0) and decoder (codebooks 1-7).
+    Uses teacher forcing: ground truth tokens for previous codebooks.
 
     Args:
         model: HeartMuLaLoRA model
-        input_ids: Input tokens [B, seq_len, 9]
+        input_ids: Input tokens [B, seq_len, 9] (8 codebooks + 1 text)
         labels: Target tokens [B, seq_len, 9]
         attention_mask: Attention mask [B, seq_len, 9]
+        codebook_weights: Optional [8] tensor for per-codebook loss weights
+        decoder_chunk_size: Process decoder in chunks to reduce VRAM (0 = no chunking)
 
     Returns:
-        Loss tensor
+        Tuple of (total_loss, loss_dict with per-codebook losses)
     """
     B, seq_len, _ = input_ids.shape
+    device = input_ids.device
+    dtype = next(model.parameters()).dtype
 
-    # Embed all tokens
-    # input_ids has shape [B, seq_len, 9]
+    # Default: equal weights for all codebooks
+    if codebook_weights is None:
+        codebook_weights = torch.ones(8, device=device)
+
+    # === Step 1: Backbone forward pass ===
     embeds = model._embed_tokens(input_ids, uncond_mask=None)
-    # embeds shape: [B, seq_len, 9, 3072]
-
-    # Apply attention mask and sum across codebook dimension
-    # Cast mask to same dtype as embeddings for consistency
-    masked_embeds = embeds * attention_mask.unsqueeze(-1).to(embeds.dtype)
+    masked_embeds = embeds * attention_mask.unsqueeze(-1).to(dtype)
     h = masked_embeds.sum(dim=2)  # [B, seq_len, 3072]
 
-    # Run backbone transformer
-    backbone_out = model.backbone(h)  # [B, seq_len, 3072]
+    backbone_out = model.backbone(h)  # [B, seq_len, backbone_dim]
 
-    # Predict codebook 0 at each position
-    logits = model.codebook0_head(backbone_out)  # [B, seq_len, 8197]
-
-    # Get labels for codebook 0 only
+    # === Step 2: Codebook 0 loss (backbone prediction) ===
+    c0_logits = model.codebook0_head(backbone_out)  # [B, seq_len, vocab]
     c0_labels = labels[:, :, 0]  # [B, seq_len]
 
-    # Reshape for cross-entropy
-    logits_flat = logits.view(-1, AUDIO_VOCAB_SIZE)  # [B*seq_len, 8197]
-    labels_flat = c0_labels.view(-1)  # [B*seq_len]
+    c0_loss = F.cross_entropy(
+        c0_logits.view(-1, AUDIO_VOCAB_SIZE),
+        c0_labels.view(-1),
+        ignore_index=-100,
+    )
 
-    # Compute loss (ignoring -100 labels)
-    loss = F.cross_entropy(logits_flat, labels_flat, ignore_index=-100)
+    # === Step 3: Decoder loss for codebooks 1-7 ===
+    # Build decoder input sequence at each position:
+    # [backbone_h, c0_embed, c1_embed, ..., c6_embed] = 8 tokens
+    # Decoder output at position i predicts codebook i (for i=1..7)
 
-    return loss
+    # Get embeddings for codebooks 0-6 (teacher forcing)
+    decoder_inputs = [backbone_out.unsqueeze(2)]  # [B, seq_len, 1, dim]
+    for cb in range(7):  # codebooks 0-6 as inputs
+        cb_tokens = input_ids[:, :, cb]  # Ground truth tokens [B, seq_len]
+        cb_embed = model._embed_audio(cb, cb_tokens)  # [B, seq_len, dim]
+        decoder_inputs.append(cb_embed.unsqueeze(2))
+
+    # Concatenate: [B, seq_len, 8, dim]
+    decoder_in = torch.cat(decoder_inputs, dim=2)
+
+    # Flatten batch and sequence for parallel processing
+    # Treat each (batch, position) as independent decoder sequence
+    decoder_in_flat = decoder_in.view(B * seq_len, 8, -1)  # [B*seq_len, 8, dim]
+
+    # Project to decoder dimension
+    projected = model.projection(decoder_in_flat)  # [B*seq_len, 8, decoder_dim]
+
+    # Flatten labels for chunked access
+    labels_flat = labels.view(B * seq_len, -1)  # [B*seq_len, 9]
+
+    # Causal mask: position i can attend to positions 0..i
+    # torchtune internally does mask[:, None, :, :], so pass 3D [batch, seq, seq]
+    decoder_mask = torch.tril(
+        torch.ones(1, 8, 8, dtype=torch.bool, device=device)
+    )
+
+    total_positions = B * seq_len
+
+    # Use chunking if enabled (decoder_chunk_size > 0)
+    if decoder_chunk_size > 0 and total_positions > decoder_chunk_size:
+        # Process decoder in chunks to reduce VRAM
+        chunk_losses = [[] for _ in range(7)]  # One list per codebook 1-7
+
+        for start_idx in range(0, total_positions, decoder_chunk_size):
+            end_idx = min(start_idx + decoder_chunk_size, total_positions)
+            chunk_projected = projected[start_idx:end_idx]  # [chunk, 8, dim]
+
+            # Run decoder on chunk
+            decoder_out = model.decoder(chunk_projected, mask=decoder_mask)
+
+            # Compute losses for codebooks 1-7 on this chunk
+            for i in range(1, 8):
+                hi = decoder_out[:, i, :]  # [chunk, decoder_dim]
+                logits_i = torch.mm(hi, model.audio_head[i - 1])  # [chunk, vocab]
+                labels_chunk = labels_flat[start_idx:end_idx, i]  # [chunk]
+
+                # Only compute loss if chunk has valid labels (not all -100)
+                valid_mask = labels_chunk != -100
+                if valid_mask.any():
+                    loss_i = F.cross_entropy(logits_i, labels_chunk, ignore_index=-100)
+                    if not torch.isnan(loss_i):
+                        chunk_losses[i - 1].append(loss_i)
+
+        # Average losses across chunks for each codebook (filter out empty lists)
+        decoder_losses = []
+        for losses in chunk_losses:
+            if losses:
+                decoder_losses.append(torch.stack(losses).mean())
+            else:
+                # Fallback: no valid chunks for this codebook, use zero loss
+                decoder_losses.append(torch.tensor(0.0, device=device, requires_grad=True))
+    else:
+        # No chunking - process all at once (original behavior)
+        decoder_out = model.decoder(projected, mask=decoder_mask)  # [B*seq_len, 8, decoder_dim]
+
+        decoder_losses = []
+        for i in range(1, 8):
+            hi = decoder_out[:, i, :]  # [B*seq_len, decoder_dim]
+            logits_i = torch.mm(hi, model.audio_head[i - 1])  # [B*seq_len, vocab]
+            labels_i = labels_flat[:, i]  # [B*seq_len]
+            loss_i = F.cross_entropy(logits_i, labels_i, ignore_index=-100)
+            decoder_losses.append(loss_i)
+
+    # === Step 4: Combine losses with weights ===
+    all_losses = [c0_loss] + decoder_losses
+
+    # Filter out nan losses and compute weighted sum
+    valid_losses = []
+    valid_weights = []
+    for w, loss in zip(codebook_weights, all_losses):
+        if not torch.isnan(loss):
+            valid_losses.append(loss)
+            valid_weights.append(w)
+
+    if valid_losses:
+        weighted_sum = sum(w * loss for w, loss in zip(valid_weights, valid_losses))
+        total_loss = weighted_sum / sum(valid_weights)
+    else:
+        # All losses are nan - shouldn't happen, but handle gracefully
+        total_loss = c0_loss  # At least use c0_loss
+
+    # Build loss dict for logging (use 0.0 for nan values)
+    def safe_item(t):
+        v = t.item()
+        return v if not (v != v) else 0.0  # nan != nan is True
+
+    loss_dict = {
+        "c0": safe_item(c0_loss),
+        **{f"c{i}": safe_item(decoder_losses[i - 1]) for i in range(1, 8)},
+        "total": safe_item(total_loss),
+    }
+
+    return total_loss, loss_dict
 
 
-def train_step(model, batch, device, dtype=None, use_amp=False) -> torch.Tensor:
+def train_step(
+    model,
+    batch,
+    device,
+    dtype=None,
+    use_amp=False,
+    codebook_weights=None,
+    decoder_chunk_size: int = 32,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Execute a single training step."""
     # Move batch to device
     input_ids = batch["input_ids"].to(device)
@@ -375,16 +501,21 @@ def train_step(model, batch, device, dtype=None, use_amp=False) -> torch.Tensor:
     # Use automatic mixed precision if enabled
     if use_amp and device.type == "cuda":
         with torch.autocast(device_type="cuda", dtype=dtype):
-            loss = compute_backbone_loss(model, input_ids, labels, attention_mask)
+            loss, loss_dict = compute_loss(
+                model, input_ids, labels, attention_mask, codebook_weights,
+                decoder_chunk_size=decoder_chunk_size,
+            )
     else:
-        # Manually convert attention_mask dtype
         attention_mask = attention_mask.to(dtype=dtype)
-        loss = compute_backbone_loss(model, input_ids, labels, attention_mask)
+        loss, loss_dict = compute_loss(
+            model, input_ids, labels, attention_mask, codebook_weights,
+            decoder_chunk_size=decoder_chunk_size,
+        )
 
-    return loss
+    return loss, loss_dict
 
 
-def train_epoch(model, dataloader, optimizer, scheduler, args, epoch: int):
+def train_epoch(model, dataloader, optimizer, scheduler, args, epoch: int, codebook_weights=None, decoder_chunk_size: int = 32):
     """Train for one epoch."""
     model.train()
     device = torch.device(args.device)
@@ -392,13 +523,18 @@ def train_epoch(model, dataloader, optimizer, scheduler, args, epoch: int):
     use_amp = args.dtype in ["float16", "bfloat16"] and device.type == "cuda"
 
     total_loss = 0.0
+    total_c0 = 0.0
+    total_decoder = 0.0
     num_steps = 0
 
     pbar = tqdm(dataloader, desc=f"Epoch {epoch + 1}/{args.epochs}")
     optimizer.zero_grad()
 
     for step, batch in enumerate(pbar):
-        loss = train_step(model, batch, device, dtype, use_amp=use_amp)
+        loss, loss_dict = train_step(
+            model, batch, device, dtype, use_amp=use_amp,
+            codebook_weights=codebook_weights, decoder_chunk_size=decoder_chunk_size,
+        )
         loss = loss / args.gradient_accumulation_steps
         loss.backward()
 
@@ -414,17 +550,29 @@ def train_epoch(model, dataloader, optimizer, scheduler, args, epoch: int):
             optimizer.zero_grad()
 
             total_loss += loss.item() * args.gradient_accumulation_steps
+            total_c0 += loss_dict['c0']
+            decoder_avg = sum(loss_dict[f"c{i}"] for i in range(1, 8)) / 7
+            total_decoder += decoder_avg
             num_steps += 1
 
+            # Display backbone (c0) and average decoder (c1-7) losses
             postfix = {
-                "loss": f"{loss.item() * args.gradient_accumulation_steps:.4f}",
+                "loss": f"{loss_dict['total']:.4f}",
+                "c0": f"{loss_dict['c0']:.3f}",
+                "c1-7": f"{decoder_avg:.3f}",
                 "lr": f"{scheduler.get_last_lr()[0]:.2e}",
             }
             if device.type == "cuda":
-                postfix["gpu_mem"] = f"{torch.cuda.memory_allocated() / 1e9:.1f}GB"
+                postfix["mem"] = f"{torch.cuda.memory_allocated() / 1e9:.1f}G"
             pbar.set_postfix(postfix)
 
-    return total_loss / max(num_steps, 1)
+    # Return dict with all average losses
+    avg_steps = max(num_steps, 1)
+    return {
+        "total": total_loss / avg_steps,
+        "c0": total_c0 / avg_steps,
+        "c1-7": total_decoder / avg_steps,
+    }
 
 
 def main():
@@ -447,6 +595,11 @@ def main():
         else:
             print(f"\nGPU: {torch.cuda.get_device_name(0)}")
             print(f"GPU Memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
+
+    # Auto-enable decoder LoRA (required for multi-codebook training)
+    if not args.decoder_lora_attn_modules:
+        print("\n[Auto-config] Enabling decoder LoRA with same modules as backbone")
+        args.decoder_lora_attn_modules = args.lora_target_modules.copy()
 
     # Validate LoRA config compatibility if resuming
     if args.resume_from:
@@ -620,9 +773,21 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Prepare codebook weights if specified
+    codebook_weights = None
+    if args.codebook_loss_weights:
+        codebook_weights = torch.tensor(
+            args.codebook_loss_weights, device=args.device
+        )
+        print(f"\nUsing custom codebook weights: {args.codebook_loss_weights}")
+
     for epoch in range(start_epoch, args.epochs):
-        avg_loss = train_epoch(model, dataloader, optimizer, scheduler, args, epoch)
-        print(f"\nEpoch {epoch + 1}/{args.epochs} - Average Loss: {avg_loss:.4f}")
+        epoch_losses = train_epoch(
+            model, dataloader, optimizer, scheduler, args, epoch,
+            codebook_weights=codebook_weights, decoder_chunk_size=args.decoder_chunk_size,
+        )
+        avg_loss = epoch_losses["total"]
+        print(f"\nEpoch {epoch + 1}/{args.epochs} - Loss: {avg_loss:.4f} | c0: {epoch_losses['c0']:.4f} | c1-7: {epoch_losses['c1-7']:.4f}")
 
         # Save checkpoint
         if (epoch + 1) % args.save_every == 0 or (epoch + 1) == args.epochs:

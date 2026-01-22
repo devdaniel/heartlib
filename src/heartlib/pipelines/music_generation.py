@@ -253,7 +253,11 @@ class HeartMuLaGenPipeline(Pipeline):
 
         for i in tqdm(range(max_audio_frames)):
             # Compute dynamic temperature based on progress
-            progress = i / max_audio_frames
+            if max_audio_frames > 3000:
+                progress = i / 3000
+            else:
+                progress = i / max_audio_frames
+
             current_temp = compute_temperature(
                 progress,
                 temp_config["start"],

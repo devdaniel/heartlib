@@ -53,7 +53,14 @@ def parse_args():
     parser.add_argument("--topk", type=int, default=50,
                         help="Top-k sampling parameter")
     parser.add_argument("--temperature", type=float, default=1.0,
-                        help="Sampling temperature")
+                        help="Sampling temperature (static value, or use with --temp_end for dynamic)")
+    parser.add_argument("--temp_start", type=float, default=None,
+                        help="Starting temperature for dynamic scheduling (overrides --temperature)")
+    parser.add_argument("--temp_end", type=float, default=None,
+                        help="Ending temperature for dynamic scheduling")
+    parser.add_argument("--temp_schedule", type=str, default="linear",
+                        choices=["linear", "cosine"],
+                        help="Temperature interpolation schedule")
     parser.add_argument("--cfg_scale", type=float, default=1.5,
                         help="Classifier-free guidance scale")
     parser.add_argument("--seed", type=int, default=None,
@@ -104,6 +111,21 @@ def main():
     )
     print("Model loaded successfully!")
 
+    # Build temperature specification
+    if args.temp_start is not None or args.temp_end is not None:
+        # Dynamic temperature mode
+        temp_start = args.temp_start if args.temp_start is not None else args.temperature
+        temp_end = args.temp_end if args.temp_end is not None else args.temperature
+        temperature = {
+            "start": temp_start,
+            "end": temp_end,
+            "schedule": args.temp_schedule,
+        }
+        print(f"Using dynamic temperature: {temp_start} -> {temp_end} ({args.temp_schedule})")
+    else:
+        # Static temperature mode (backwards compatible)
+        temperature = args.temperature
+
     # Generate music
     print("\nGenerating music...")
     with torch.no_grad():
@@ -117,7 +139,7 @@ def main():
             max_audio_length_ms=args.max_audio_length_ms,
             save_path=args.save_path,
             topk=args.topk,
-            temperature=args.temperature,
+            temperature=temperature,
             cfg_scale=args.cfg_scale,
             seed=args.seed,
         )

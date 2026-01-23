@@ -491,16 +491,40 @@ class HeartMuLaGenPipeline(Pipeline):
             # Merge - handle different ranks for backbone vs decoder
             full_state_dict = {**base_state_dict, **lora_state_dict}
 
+            # Expand audio_head into per-layer weights if audio_head LoRA was used
+            has_audio_head_lora = any(k.startswith("audio_head_layers.") for k in lora_state_dict)
+            if has_audio_head_lora and "audio_head" in full_state_dict:
+                audio_head_param = full_state_dict.pop("audio_head")  # [7, 3072, 8197]
+                for i in range(audio_head_param.shape[0]):
+                    # nn.Linear weight is [out, in], original is [in, out]
+                    full_state_dict[f"audio_head_layers.{i}.weight"] = audio_head_param[i].T
+
             # Check if decoder has different rank/alpha
             decoder_rank = lora_config.get_decoder_rank()
             decoder_alpha = lora_config.get_decoder_alpha()
+            audio_head_rank = lora_config.get_audio_head_rank()
+            audio_head_alpha = lora_config.get_audio_head_alpha()
             backbone_rank = lora_config.lora_rank
             backbone_alpha = lora_config.lora_alpha
 
-            if decoder_rank != backbone_rank or decoder_alpha != backbone_alpha:
-                # Need to merge backbone and decoder separately
-                backbone_dict = {k: v for k, v in full_state_dict.items() if not k.startswith("decoder.")}
-                decoder_dict = {k: v for k, v in full_state_dict.items() if k.startswith("decoder.")}
+            # Separate into groups by rank/alpha for merging
+            all_same = (decoder_rank == backbone_rank and decoder_alpha == backbone_alpha
+                        and audio_head_rank == backbone_rank and audio_head_alpha == backbone_alpha)
+
+            if all_same:
+                merged_state_dict = get_merged_lora_ckpt(
+                    full_state_dict,
+                    rank=backbone_rank,
+                    alpha=backbone_alpha * lora_strength,
+                )
+            else:
+                # Separate by component and merge with respective rank/alpha
+                backbone_dict = {k: v for k, v in full_state_dict.items()
+                                 if not k.startswith("decoder.") and not k.startswith("audio_head_layers.")}
+                decoder_dict = {k: v for k, v in full_state_dict.items()
+                                if k.startswith("decoder.")}
+                audio_head_dict = {k: v for k, v in full_state_dict.items()
+                                   if k.startswith("audio_head_layers.")}
 
                 merged_backbone = get_merged_lora_ckpt(
                     backbone_dict,
@@ -512,14 +536,24 @@ class HeartMuLaGenPipeline(Pipeline):
                     rank=decoder_rank,
                     alpha=decoder_alpha * lora_strength,
                 )
-                merged_state_dict = {**merged_backbone, **merged_decoder}
-            else:
-                # Same rank/alpha for both - use single merge
-                merged_state_dict = get_merged_lora_ckpt(
-                    full_state_dict,
-                    rank=backbone_rank,
-                    alpha=backbone_alpha * lora_strength,
-                )
+                merged_audio_head = get_merged_lora_ckpt(
+                    audio_head_dict,
+                    rank=audio_head_rank,
+                    alpha=audio_head_alpha * lora_strength,
+                ) if audio_head_dict else {}
+                merged_state_dict = {**merged_backbone, **merged_decoder, **merged_audio_head}
+
+            # Collapse audio_head_layers back into single audio_head parameter
+            if has_audio_head_lora:
+                audio_head_weights = []
+                i = 0
+                while f"audio_head_layers.{i}.weight" in merged_state_dict:
+                    # Transpose back: [out, in] -> [in, out]
+                    w = merged_state_dict.pop(f"audio_head_layers.{i}.weight")
+                    audio_head_weights.append(w.T)
+                    i += 1
+                if audio_head_weights:
+                    merged_state_dict["audio_head"] = torch.stack(audio_head_weights)
 
             # Load merged weights into standard HeartMuLa
             heartmula = HeartMuLa.from_pretrained(

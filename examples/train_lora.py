@@ -98,6 +98,12 @@ def parse_args():
                         help="Scaling factor for decoder LoRA (defaults to --lora_alpha if not set)")
     parser.add_argument("--apply_lora_to_output_head", action="store_true",
                         help="Apply LoRA to codebook0_head output layer")
+    parser.add_argument("--apply_lora_to_audio_head", action="store_true",
+                        help="Apply LoRA to audio_head layers (codebooks 1-7 output projections)")
+    parser.add_argument("--audio_head_lora_rank", type=int, default=None,
+                        help="Rank for audio_head LoRA (defaults to decoder rank)")
+    parser.add_argument("--audio_head_lora_alpha", type=float, default=None,
+                        help="Alpha for audio_head LoRA (defaults to decoder alpha)")
     parser.add_argument("--quantize_base", action="store_true",
                         help="Quantize base model (QLoRA)")
     parser.add_argument("--use_dora", action="store_true",
@@ -220,6 +226,9 @@ def setup_model(args) -> HeartMuLaLoRA:
         decoder_lora_rank=args.decoder_lora_rank,
         decoder_lora_alpha=args.decoder_lora_alpha,
         apply_lora_to_output_head=args.apply_lora_to_output_head,
+        apply_lora_to_audio_head=args.apply_lora_to_audio_head,
+        audio_head_lora_rank=args.audio_head_lora_rank,
+        audio_head_lora_alpha=args.audio_head_lora_alpha,
         quantize_base=args.quantize_base,
         use_dora=args.use_dora,
     )
@@ -253,11 +262,16 @@ def setup_model(args) -> HeartMuLaLoRA:
         print(f"Decoder:  rank={lora_config.get_decoder_rank()}, alpha={lora_config.get_decoder_alpha()}")
     else:
         print("Decoder:  frozen (no LoRA)")
+    if lora_config.apply_lora_to_audio_head:
+        print(f"Audio head: rank={lora_config.get_audio_head_rank()}, alpha={lora_config.get_audio_head_alpha()}")
+    else:
+        print("Audio head: frozen (no LoRA)")
 
     # Verify LoRA adapters are applied
     print("\n=== LoRA Adapter Verification ===")
     backbone_params = []
     decoder_params = []
+    audio_head_params = []
     other_params = []
 
     for name, param in model.named_parameters():
@@ -265,12 +279,14 @@ def setup_model(args) -> HeartMuLaLoRA:
             if "lora" in name.lower() or "magnitude" in name.lower():
                 if "backbone" in name:
                     backbone_params.append((name, param.shape))
+                elif "audio_head_layers" in name:
+                    audio_head_params.append((name, param.shape))
                 elif "decoder" in name:
                     decoder_params.append((name, param.shape))
                 else:
                     other_params.append((name, param.shape))
 
-    total_lora = len(backbone_params) + len(decoder_params) + len(other_params)
+    total_lora = len(backbone_params) + len(decoder_params) + len(audio_head_params) + len(other_params)
     if total_lora > 0:
         print(f"Found {total_lora} LoRA parameter tensors:")
         if backbone_params:
@@ -285,6 +301,12 @@ def setup_model(args) -> HeartMuLaLoRA:
                 print(f"    {name}: {list(shape)}")
             if len(decoder_params) > 3:
                 print(f"    ... ({len(decoder_params) - 3} more)")
+        if audio_head_params:
+            print(f"\n  Audio Head ({len(audio_head_params)} tensors):")
+            for name, shape in audio_head_params[:3]:
+                print(f"    {name}: {list(shape)}")
+            if len(audio_head_params) > 3:
+                print(f"    ... ({len(audio_head_params) - 3} more)")
         if other_params:
             print(f"\n  Other ({len(other_params)} tensors):")
             for name, shape in other_params[:3]:
@@ -421,7 +443,7 @@ def compute_loss(
             # Compute losses for codebooks 1-7 on this chunk
             for i in range(1, 8):
                 hi = decoder_out[:, i, :]  # [chunk, decoder_dim]
-                logits_i = torch.mm(hi, model.audio_head[i - 1])  # [chunk, vocab]
+                logits_i = model.compute_audio_logits(i - 1, hi)  # [chunk, vocab]
                 labels_chunk = labels_flat[start_idx:end_idx, i]  # [chunk]
 
                 # Only compute loss if chunk has valid labels (not all -100)
@@ -446,7 +468,7 @@ def compute_loss(
         decoder_losses = []
         for i in range(1, 8):
             hi = decoder_out[:, i, :]  # [B*seq_len, decoder_dim]
-            logits_i = torch.mm(hi, model.audio_head[i - 1])  # [B*seq_len, vocab]
+            logits_i = model.compute_audio_logits(i - 1, hi)  # [B*seq_len, vocab]
             labels_i = labels_flat[:, i]  # [B*seq_len]
             loss_i = F.cross_entropy(logits_i, labels_i, ignore_index=-100)
             decoder_losses.append(loss_i)
@@ -630,6 +652,13 @@ def main():
                 errors.append(f"  decoder_lora_rank: checkpoint={saved_decoder_rank}, args={args_decoder_rank}")
         if saved_config.apply_lora_to_output_head != args.apply_lora_to_output_head:
             errors.append(f"  apply_lora_to_output_head: checkpoint={saved_config.apply_lora_to_output_head}, args={args.apply_lora_to_output_head}")
+        if saved_config.apply_lora_to_audio_head != args.apply_lora_to_audio_head:
+            errors.append(f"  apply_lora_to_audio_head: checkpoint={saved_config.apply_lora_to_audio_head}, args={args.apply_lora_to_audio_head}")
+        if saved_config.apply_lora_to_audio_head:
+            saved_ah_rank = saved_config.get_audio_head_rank()
+            args_ah_rank = args.audio_head_lora_rank if args.audio_head_lora_rank is not None else (args.decoder_lora_rank if args.decoder_lora_rank is not None else args.lora_rank)
+            if saved_ah_rank != args_ah_rank:
+                errors.append(f"  audio_head_lora_rank: checkpoint={saved_ah_rank}, args={args_ah_rank}")
 
         if errors:
             print("\nERROR: Cannot resume - incompatible LoRA architecture parameters:")
@@ -662,6 +691,12 @@ def main():
         print(f"  Decoder LoRA alpha: {decoder_alpha}")
     print(f"  Decoder MLP LoRA: {args.decoder_lora_mlp}")
     print(f"  Output head LoRA: {args.apply_lora_to_output_head}")
+    print(f"  Audio head LoRA: {args.apply_lora_to_audio_head}")
+    if args.apply_lora_to_audio_head:
+        ah_rank = args.audio_head_lora_rank if args.audio_head_lora_rank is not None else (args.decoder_lora_rank if args.decoder_lora_rank is not None else args.lora_rank)
+        ah_alpha = args.audio_head_lora_alpha if args.audio_head_lora_alpha is not None else (args.decoder_lora_alpha if args.decoder_lora_alpha is not None else args.lora_alpha)
+        print(f"  Audio head LoRA rank: {ah_rank}")
+        print(f"  Audio head LoRA alpha: {ah_alpha}")
     print(f"  Quantize base: {args.quantize_base}")
     print(f"  Epochs: {args.epochs}")
     print(f"  Batch size: {args.batch_size}")

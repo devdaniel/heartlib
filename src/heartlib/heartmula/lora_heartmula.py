@@ -309,12 +309,29 @@ class HeartMuLaLoRA(nn.Module):
                 backbone_dim, config.audio_vocab_size, bias=False
             )
 
-        # Audio head for remaining codebooks (Parameter, not LoRA-adapted)
-        self.audio_head = nn.Parameter(
-            torch.empty(
-                config.audio_num_codebooks - 1, decoder_dim, config.audio_vocab_size
+        # Audio head for remaining codebooks (7 linear projections: decoder_dim -> audio_vocab_size)
+        if lora_config.apply_lora_to_audio_head:
+            adapter_cls = DoRALinear if lora_config.use_dora else LoRALinear
+            audio_head_rank = lora_config.get_audio_head_rank()
+            audio_head_alpha = lora_config.get_audio_head_alpha()
+            self.audio_head_layers = nn.ModuleList([
+                adapter_cls(
+                    decoder_dim,
+                    config.audio_vocab_size,
+                    rank=audio_head_rank,
+                    alpha=audio_head_alpha,
+                    dropout=lora_config.lora_dropout,
+                    use_bias=False,
+                    quantize_base=lora_config.quantize_base,
+                )
+                for _ in range(config.audio_num_codebooks - 1)
+            ])
+        else:
+            self.audio_head = nn.Parameter(
+                torch.empty(
+                    config.audio_num_codebooks - 1, decoder_dim, config.audio_vocab_size
+                )
             )
-        )
 
         # MUQ linear layer for style embeddings
         self.muq_linear = nn.Linear(config.muq_dim, backbone_dim)
@@ -323,7 +340,8 @@ class HeartMuLaLoRA(nn.Module):
 
     def _init_weights(self):
         """Initialize weights for non-LoRA layers."""
-        nn.init.normal_(self.audio_head, mean=0.0, std=0.02)
+        if hasattr(self, 'audio_head'):
+            nn.init.normal_(self.audio_head, mean=0.0, std=0.02)
 
     def setup_caches(self, max_batch_size: int):
         """Setup KV caches for inference."""
@@ -436,7 +454,7 @@ class HeartMuLaLoRA(nn.Module):
             decoder_h = self.decoder(
                 self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
             )
-            ci_logits = torch.mm(decoder_h[:, -1, :], self.audio_head[i - 1])
+            ci_logits = self.compute_audio_logits(i - 1, decoder_h[:, -1, :])
 
             if cfg_scale > 1.0 and b > 1 and (b % 2 == 0):
                 actual_B = b // 2
@@ -454,6 +472,13 @@ class HeartMuLaLoRA(nn.Module):
             curr_pos = curr_pos[:, -1:] + 1
 
         return curr_sample
+
+    def compute_audio_logits(self, codebook_idx: int, hidden: torch.Tensor) -> torch.Tensor:
+        """Compute audio logits for a codebook (1-7), using LoRA layers or nn.Parameter."""
+        if hasattr(self, 'audio_head_layers'):
+            return self.audio_head_layers[codebook_idx](hidden)
+        else:
+            return torch.mm(hidden, self.audio_head[codebook_idx])
 
     def _embed_audio(self, codebook: int, tokens: torch.Tensor) -> torch.Tensor:
         """Embed audio tokens for a specific codebook."""
@@ -526,6 +551,16 @@ class HeartMuLaLoRA(nn.Module):
             state_dict = {}
             for shard in sorted(checkpoint_path.glob("model*.safetensors")):
                 state_dict.update(load_file(shard))
+
+        # Remap audio_head weights if using LoRA audio_head layers
+        if lora_config.apply_lora_to_audio_head and "audio_head" in state_dict:
+            audio_head_param = state_dict.pop("audio_head")  # [7, 3072, 8197]
+            num_codebooks = audio_head_param.shape[0]
+            for i in range(num_codebooks):
+                # nn.Linear stores weight as [out_features, in_features]
+                # Original audio_head[i] is [in_dim, out_dim], used as mm(h, audio_head[i])
+                # So weight = audio_head[i].T to get [out_dim, in_dim]
+                state_dict[f"audio_head_layers.{i}.weight"] = audio_head_param[i].T
 
         # Load with strict=False to allow LoRA parameters to be missing
         missing, unexpected = model.load_state_dict(state_dict, strict=False)

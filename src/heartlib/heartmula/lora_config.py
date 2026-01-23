@@ -51,6 +51,9 @@ class HeartMuLaLoRAConfig:
 
     # HeartMuLa-specific layers
     apply_lora_to_output_head: bool = False
+    apply_lora_to_audio_head: bool = False
+    audio_head_lora_rank: Optional[int] = None
+    audio_head_lora_alpha: Optional[float] = None
 
     # Quantization (QLoRA)
     quantize_base: bool = False
@@ -66,6 +69,14 @@ class HeartMuLaLoRAConfig:
         """Get effective decoder LoRA alpha."""
         return self.decoder_lora_alpha if self.decoder_lora_alpha is not None else self.lora_alpha
 
+    def get_audio_head_rank(self) -> int:
+        """Get effective audio_head LoRA rank."""
+        return self.audio_head_lora_rank if self.audio_head_lora_rank is not None else self.get_decoder_rank()
+
+    def get_audio_head_alpha(self) -> float:
+        """Get effective audio_head LoRA alpha."""
+        return self.audio_head_lora_alpha if self.audio_head_lora_alpha is not None else self.get_decoder_alpha()
+
     def to_dict(self) -> dict:
         """Convert config to dictionary for serialization."""
         return {
@@ -79,6 +90,9 @@ class HeartMuLaLoRAConfig:
             "decoder_lora_rank": self.decoder_lora_rank,
             "decoder_lora_alpha": self.decoder_lora_alpha,
             "apply_lora_to_output_head": self.apply_lora_to_output_head,
+            "apply_lora_to_audio_head": self.apply_lora_to_audio_head,
+            "audio_head_lora_rank": self.audio_head_lora_rank,
+            "audio_head_lora_alpha": self.audio_head_lora_alpha,
             "quantize_base": self.quantize_base,
             "use_dora": self.use_dora,
         }
@@ -86,7 +100,11 @@ class HeartMuLaLoRAConfig:
     @classmethod
     def from_dict(cls, config_dict: dict) -> "HeartMuLaLoRAConfig":
         """Create config from dictionary."""
-        return cls(**config_dict)
+        # Filter to only known fields for backward compatibility
+        import dataclasses
+        known_fields = {f.name for f in dataclasses.fields(cls)}
+        filtered = {k: v for k, v in config_dict.items() if k in known_fields}
+        return cls(**filtered)
 
     def estimate_trainable_params(
         self,
@@ -137,8 +155,18 @@ class HeartMuLaLoRAConfig:
 
         decoder_total = decoder_num_layers * (decoder_attn_params + decoder_mlp_params)
 
+        # Audio head LoRA params (7 linear layers, each decoder_embed_dim -> 8197)
+        audio_head_params = 0
+        if self.apply_lora_to_audio_head:
+            audio_head_rank = self.get_audio_head_rank()
+            audio_vocab_size = 8197
+            num_codebooks = 7
+            # Each layer: lora_a (in_dim * rank) + lora_b (rank * out_dim)
+            audio_head_params = num_codebooks * (decoder_embed_dim * audio_head_rank + audio_head_rank * audio_vocab_size)
+
         return {
             "backbone_params": backbone_total,
             "decoder_params": decoder_total,
-            "total_params": backbone_total + decoder_total,
+            "audio_head_params": audio_head_params,
+            "total_params": backbone_total + decoder_total + audio_head_params,
         }

@@ -314,6 +314,7 @@ class HeartMuLaLoRA(nn.Module):
             adapter_cls = DoRALinear if lora_config.use_dora else LoRALinear
             audio_head_rank = lora_config.get_audio_head_rank()
             audio_head_alpha = lora_config.get_audio_head_alpha()
+            # Don't quantize audio_head: vocab_size=8197 is not NF4-block-aligned
             self.audio_head_layers = nn.ModuleList([
                 adapter_cls(
                     decoder_dim,
@@ -322,7 +323,7 @@ class HeartMuLaLoRA(nn.Module):
                     alpha=audio_head_alpha,
                     dropout=lora_config.lora_dropout,
                     use_bias=False,
-                    quantize_base=lora_config.quantize_base,
+                    quantize_base=False,
                 )
                 for _ in range(config.audio_num_codebooks - 1)
             ])

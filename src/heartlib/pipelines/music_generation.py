@@ -555,6 +555,13 @@ class HeartMuLaGenPipeline(Pipeline):
                 if audio_head_weights:
                     merged_state_dict["audio_head"] = torch.stack(audio_head_weights)
 
+            # Load fully fine-tuned decoder weights if present
+            decoder_weights_path = os.path.join(lora_path, "decoder_weights.pt")
+            if os.path.isfile(decoder_weights_path):
+                decoder_state = torch.load(decoder_weights_path, map_location="cpu", weights_only=True)
+                merged_state_dict.update(decoder_state)
+                print(f"Loaded fine-tuned decoder weights ({sum(v.numel() for v in decoder_state.values()):,} params)")
+
             # Load merged weights into standard HeartMuLa
             heartmula = HeartMuLa.from_pretrained(
                 heartmula_path,

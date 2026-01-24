@@ -104,6 +104,8 @@ def parse_args():
                         help="Rank for audio_head LoRA (defaults to decoder rank)")
     parser.add_argument("--audio_head_lora_alpha", type=float, default=None,
                         help="Alpha for audio_head LoRA (defaults to decoder alpha)")
+    parser.add_argument("--finetune_decoder", action="store_true",
+                        help="Fully fine-tune decoder, projection, and audio_head (no LoRA on decoder)")
     parser.add_argument("--quantize_base", action="store_true",
                         help="Quantize base model (QLoRA)")
     parser.add_argument("--use_dora", action="store_true",
@@ -210,6 +212,27 @@ def load_training_state(
     }
 
 
+def save_decoder_weights(model, checkpoint_dir: Path):
+    """Save decoder, projection, and audio_head weights for --finetune_decoder."""
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    decoder_state = {}
+    for name, param in model.named_parameters():
+        if name.startswith("decoder.") or name.startswith("projection.") or name == "audio_head":
+            decoder_state[name] = param.detach().cpu()
+    torch.save(decoder_state, checkpoint_dir / "decoder_weights.pt")
+    print(f"Saved decoder weights: {sum(v.numel() for v in decoder_state.values()):,} parameters")
+
+
+def load_decoder_weights(model, checkpoint_dir: Path):
+    """Load decoder, projection, and audio_head weights for --finetune_decoder."""
+    weights_path = checkpoint_dir / "decoder_weights.pt"
+    if not weights_path.exists():
+        raise FileNotFoundError(f"Decoder weights not found at {weights_path}")
+    decoder_state = torch.load(weights_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(decoder_state, strict=False)
+    print(f"Loaded decoder weights from {weights_path}")
+
+
 def setup_model(args) -> HeartMuLaLoRA:
     """Load model and configure LoRA."""
     print(f"Loading model from {args.model_path}...")
@@ -253,19 +276,34 @@ def setup_model(args) -> HeartMuLaLoRA:
 
     # Freeze base model, enable LoRA training
     freeze_base_model(model)
+
+    # If --finetune_decoder, unfreeze decoder + projection + audio_head
+    if args.finetune_decoder:
+        decoder_unfrozen = 0
+        for name, param in model.named_parameters():
+            if name.startswith("decoder.") or name.startswith("projection.") or name == "audio_head":
+                param.requires_grad = True
+                decoder_unfrozen += param.numel()
+        print(f"\n[Fine-tune decoder] Unfroze {decoder_unfrozen:,} decoder/projection/audio_head parameters")
+
     print_trainable_parameters(model)
 
     # Print LoRA configuration
     print("\n=== LoRA Configuration ===")
     print(f"Backbone: rank={lora_config.lora_rank}, alpha={lora_config.lora_alpha}")
-    if lora_config.decoder_lora_attn_modules:
-        print(f"Decoder:  rank={lora_config.get_decoder_rank()}, alpha={lora_config.get_decoder_alpha()}")
+    if args.finetune_decoder:
+        print("Decoder:  fully trainable (no LoRA)")
+        print("Projection: fully trainable")
+        print("Audio head: fully trainable")
     else:
-        print("Decoder:  frozen (no LoRA)")
-    if lora_config.apply_lora_to_audio_head:
-        print(f"Audio head: rank={lora_config.get_audio_head_rank()}, alpha={lora_config.get_audio_head_alpha()}")
-    else:
-        print("Audio head: frozen (no LoRA)")
+        if lora_config.decoder_lora_attn_modules:
+            print(f"Decoder:  rank={lora_config.get_decoder_rank()}, alpha={lora_config.get_decoder_alpha()}")
+        else:
+            print("Decoder:  frozen (no LoRA)")
+        if lora_config.apply_lora_to_audio_head:
+            print(f"Audio head: rank={lora_config.get_audio_head_rank()}, alpha={lora_config.get_audio_head_alpha()}")
+        else:
+            print("Audio head: frozen (no LoRA)")
 
     # Verify LoRA adapters are applied
     print("\n=== LoRA Adapter Verification ===")
@@ -618,8 +656,15 @@ def main():
             print(f"\nGPU: {torch.cuda.get_device_name(0)}")
             print(f"GPU Memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
 
-    # Auto-enable decoder LoRA (required for multi-codebook training)
-    if not args.decoder_lora_attn_modules:
+    # Handle --finetune_decoder: fully fine-tune decoder instead of LoRA
+    if args.finetune_decoder:
+        print("\n[Fine-tune decoder] Decoder, projection, and audio_head will be fully trainable (no LoRA)")
+        args.decoder_lora_attn_modules = []
+        args.decoder_lora_mlp = False
+        args.apply_lora_to_audio_head = False
+
+    # Auto-enable decoder LoRA (required for multi-codebook training, skip if fully fine-tuning)
+    if not args.finetune_decoder and not args.decoder_lora_attn_modules:
         print("\n[Auto-config] Enabling decoder LoRA with same modules as backbone")
         args.decoder_lora_attn_modules = args.lora_target_modules.copy()
 
@@ -690,6 +735,7 @@ def main():
         print(f"  Decoder LoRA rank: {decoder_rank}")
         print(f"  Decoder LoRA alpha: {decoder_alpha}")
     print(f"  Decoder MLP LoRA: {args.decoder_lora_mlp}")
+    print(f"  Fine-tune decoder: {args.finetune_decoder}")
     print(f"  Output head LoRA: {args.apply_lora_to_output_head}")
     print(f"  Audio head LoRA: {args.apply_lora_to_audio_head}")
     if args.apply_lora_to_audio_head:
@@ -792,6 +838,11 @@ def main():
         load_lora_weights(model, resume_path)
         print("  LoRA weights loaded")
 
+        # Load decoder weights if fine-tuning decoder
+        if args.finetune_decoder and (resume_path / "decoder_weights.pt").exists():
+            load_decoder_weights(model, resume_path)
+            print("  Decoder weights loaded")
+
         # Load training state
         resumed_state = load_training_state(
             resume_path,
@@ -838,6 +889,8 @@ def main():
                     "args": vars(args),
                 },
             )
+            if args.finetune_decoder:
+                save_decoder_weights(model, checkpoint_dir)
             # Save training state for resume capability
             save_training_state(
                 checkpoint_dir,
@@ -857,6 +910,8 @@ def main():
                     lora_config,
                     save_merged=args.save_merged,
                 )
+                if args.finetune_decoder:
+                    save_decoder_weights(model, output_dir / "best")
                 # Also save training state for best model
                 save_training_state(
                     output_dir / "best",
